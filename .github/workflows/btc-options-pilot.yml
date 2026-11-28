@@ -60,9 +60,9 @@ jobs:
                   else: hi=mid
               return (lo+hi)/2
           # Fixed a priori pilot grid. Compare all versions on the same January dates.
-          variants=[(distance,ratio,mode,slip) for distance in (1.,1.5) for ratio in (0.,1.2) for mode in ("scheduled","tp50_sl100") for slip in (0.,.01)]
-          labels={v:f"em{v[0]}_ivrv{v[1]}_{v[2]}_slip{v[3]}" for v in variants}
-          counters={v:Counter() for v in variants}; records=[]
+          variants=[(distance,ratio,mode,slip,source) for distance in (1.,1.5) for ratio in (0.,1.2) for mode in ("scheduled","tp50_sl100") for slip in (0.,.01) for source in ("traded","mark_proxy")]
+          labels={v:f"em{v[0]}_ivrv{v[1]}_{v[2]}_slip{v[3]}_{v[4]}" for v in variants}
+          counters={v:Counter() for v in variants}; records=[]; diagnostics=[]; incomplete=[]
           first=dt.date(2025,1,1)
           for i in range(31):
               day=first+dt.timedelta(days=i)
@@ -72,7 +72,7 @@ jobs:
               # Historical BTC perpetual is a disclosed proxy for option forward.
               hour=stamp(day,12); hs=candles("BTCUSD",hour-168*3600,hour-3600,"1h")
               timestamps=list(range(hour-168*3600,hour,3600))
-              spot=candles("BTCUSD",en-60,ex)
+              spot=candles("BTCUSD",en-60,ex+900)
               if not all(t in hs and hs[t][1]>0 for t in timestamps) or en-60 not in spot:
                   for v in variants: counters[v]["missing_underlying"]+=1
                   continue
@@ -85,7 +85,7 @@ jobs:
               def load(symbols):
                   todo=sorted(set(symbols)-set(cache))
                   with ThreadPoolExecutor(max_workers=3) as pool:
-                      for s,data in zip(todo,pool.map(lambda s:candles(s,en-60,ex),todo)): cache[s]=data
+                      for s,data in zip(todo,pool.map(lambda s:candles(s,en-60,ex+900),todo)): cache[s]=data
               atms=["MARK:"+symbol(k,atm) for k in ("C","P")]
               load(atms)
               if not all(en-60 in cache[s] for s in atms) or rv<=0:
@@ -103,46 +103,64 @@ jobs:
                   call=math.ceil((f+distance*em)/1000)*1000
                   legs_by_distance[distance]=[(symbol("P",put-1000),1),(symbol("P",put),-1),(symbol("C",call),-1),(symbol("C",call+1000),1)]
               load([p+s for legs in legs_by_distance.values() for s,_ in legs for p in ("","MARK:")])
-              def execution(legs,t,opening,slip):
-                  if t not in spot or not all(t in cache[s] and cache[s][t][0]>0 for s,_ in legs): return None
-                  raw=[]; fees=0
-                  for s,side in legs:
-                      p=cache[s][t][0]*(1+side*(1 if opening else -1)*slip)
-                      raw.append(p)
-                      # Fixed standard historical fee assumption: notional 0.03%, cap 10%, plus GST.
-                      fees+=min(spot[t][0]*.0003,p*.10)*.001*1.18
-                  return raw,fees
+              for sym,data in cache.items():
+                  diagnostics.append(dict(day=day.isoformat(),symbol=sym,candles=len(data),entry_window=sum(en<=t<=en+900 and p[0]>0 for t,p in data.items()),exit_window=sum(ex<=t<=ex+900 and p[0]>0 for t,p in data.items())))
+              def execution(legs,t,opening,slip,source):
+                  raw=[None]*len(legs); times=[None]*len(legs); fees=0.
+                  prefix="" if source=="traded" else "MARK:"
+                  deadline=t+900
+                  cursor=t
+                  for group in (1,-1) if opening else (-1,1):
+                      for i,(s,side) in enumerate(legs):
+                          if side!=group: continue
+                          data=cache[prefix+s]
+                          found=next((u for u in range(cursor,deadline+1,60) if u in spot and u in data and data[u][0]>0),None)
+                          if found is None: continue
+                          p=data[found][0]*(1+side*(1 if opening else -1)*slip)
+                          raw[i]=p; times[i]=found
+                          fees+=min(spot[found][0]*.0003,p*.10)*.001*1.18
+                      indices=[i for i,(_,side) in enumerate(legs) if side==group]
+                      if any(times[i] is None for i in indices): return raw,fees,times,False
+                      cursor=max(times[i] for i in indices)+60
+                  return raw,fees,times,True
               for v in variants:
-                  dist,threshold,mode,slip=v; ctr=counters[v]; ctr["eligible_dates"]+=1
+                  dist,threshold,mode,slip,source=v; ctr=counters[v]; ctr["eligible_dates"]+=1
                   if iv/rv<threshold: ctr["filter_rejected"]+=1; continue
                   legs=legs_by_distance[dist]
-                  e=execution(legs,en,True,slip)
-                  if e is None: ctr["missing_entry"]+=1; continue
-                  ep,ef=e
+                  if not all(en-60 in cache["MARK:"+s] for s,_ in legs):
+                      ctr["missing_preentry_marks"]+=1; continue
+                  indicative=-sum(side*cache["MARK:"+s][en-60][1] for s,side in legs)*.001
+                  if not 0<indicative<1:
+                      ctr["invalid_indicative_credit"]+=1; continue
+                  ep,ef,et,ok=execution(legs,en,True,slip,source)
+                  if not ok:
+                      key="partial_entry_unresolved" if any(t is not None for t in et) else "missing_entry"
+                      ctr[key]+=1
+                      if key=="partial_entry_unresolved":
+                          incomplete.append(dict(variant=labels[v],day=str(day),reason=key,legs=legs,entry_prices=ep,entry_times=et,fees=ef))
+                      continue
+                  ctr["entered"]+=1
                   credit=-sum(side*p for (_,side),p in zip(legs,ep))*.001
-                  if not 0<credit<1: ctr["invalid_credit"]+=1; continue
+                  if not 0<credit<1: ctr["unexpected_credit"]+=1
                   exit_t=ex; reason="scheduled"
-                  if mode!="scheduled":
-                      missing_mark=False
-                      for t in range(en,ex,60):
+                  if mode!="scheduled" and credit>0:
+                      for t in range(max(et),ex,60):
                           if not all(t in cache["MARK:"+s] for s,_ in legs):
-                              missing_mark=True; break
+                              ctr["missing_mark_path"]+=1
+                              exit_t=t+60; reason="missing_mark_emergency"; break
                           mark=sum(side*cache["MARK:"+s][t][1] for s,side in legs)*.001
                           gross=credit+mark
                           if gross>=.5*credit or gross<=-credit:
                               exit_t=t+60; reason="tp" if gross>=.5*credit else "sl"; break
-                      if missing_mark: ctr["missing_mark_path"]+=1; continue
-                  # No fabricated price: retry after exit signal only, up to five minutes, capped at planned exit.
-                  x=None
-                  for t in range(exit_t,min(exit_t+300,ex)+1,60):
-                      x=execution(legs,t,False,slip)
-                      if x is not None: exit_t=t; break
-                  if x is None: ctr["missing_exit_unresolved"]+=1; continue
-                  xp,xf=x
+                  xp,xf,xt,ok=execution(legs,exit_t,False,slip,source)
+                  if not ok:
+                      ctr["missing_exit_unresolved"]+=1
+                      incomplete.append(dict(variant=labels[v],day=str(day),reason="missing_exit_unresolved",legs=legs,entry_prices=ep,entry_times=et,exit_prices=xp,exit_times=xt,fees=ef+xf))
+                      continue
                   gross=credit+sum(side*p for (_,side),p in zip(legs,xp))*.001
                   net=gross-ef-xf
                   ctr["completed"]+=1
-                  records.append(dict(variant=labels[v],day=day.isoformat(),expiry=expiry.isoformat(),entry_utc=en,exit_utc=exit_t,iv=iv,rv=rv,expected_move=em,legs=json.dumps(legs),entry_prices=json.dumps(ep),exit_prices=json.dumps(xp),credit=credit,gross=gross,fees=ef+xf,net=net,reason=reason))
+                  records.append(dict(variant=labels[v],source=source,day=day.isoformat(),expiry=expiry.isoformat(),entry_utc=max(et),exit_utc=max(xt),entry_times=json.dumps(et),exit_times=json.dumps(xt),iv=iv,rv=rv,expected_move=em,legs=json.dumps(legs),entry_prices=json.dumps(ep),exit_prices=json.dumps(xp),credit=credit,gross=gross,fees=ef+xf,net=net,reason=reason))
               print(day, "series",len(cache),"IV/RV",round(iv/rv,3),"completed to date",len(records),flush=True)
           summary=[]
           for v in variants:
@@ -152,14 +170,16 @@ jobs:
               eq=peak=100.; dd=0.
               for x in pnl:
                   eq+=x; peak=max(peak,eq); dd=max(dd,(peak-eq)/peak*100)
-              summary.append(dict(variant=labels[v],**dict(counters[v]),trades=len(rr),wins=wins,losses=losses,net_usd=sum(pnl),gross_usd=sum(r["gross"] for r in rr),fees_usd=sum(r["fees"] for r in rr),pf=gp/gl if gl else None,closed_trade_dd_pct=dd))
-          report={"scope":"January 2025 weekdays, next daily expiry, fixed one lot per leg, 100 USD reference balance","limitations":["Pilot only; not annual evidence","Perpetual used as forward proxy; model IV assumes zero rates","No historical bid/ask; synchronous minute opens and fixed 0/1% adverse premium slippage are assumptions","Missing fills are counted and excluded from completed-trade PnL; unresolved exits invalidate complete performance","Historical fees fixed at 0.03%/10% cap plus GST, actual schedule unverified","No exchange margin or liquidation simulation; closed-trade drawdown only","Not an exact replica of earlier Delta Algo Builder strategy; tests expected-move strikes and IV/RV"],"variants":summary}
+              summary.append(dict(variant=labels[v],source=v[4],complete_performance=bool(rr) and not any(counters[v][k] for k in ("partial_entry_unresolved","missing_exit_unresolved","missing_mark_path")),**dict(counters[v]),trades=len(rr),wins=wins,losses=losses,net_usd=sum(pnl),gross_usd=sum(r["gross"] for r in rr),fees_usd=sum(r["fees"] for r in rr),pf=gp/gl if gl else None,closed_trade_dd_pct=dd))
+          report={"scope":"January 2025 weekdays, next daily expiry, fixed one lot per leg, 100 USD reference balance","limitations":["Pilot only; not annual evidence","Perpetual used as forward proxy; model IV assumes zero rates","No historical bid/ask; first observed minute opens in a 15-minute window, protective groups first, and fixed 0/1% adverse premium slippage are assumptions; mark_proxy is not executable evidence","Partial entries and unresolved exits are reported separately and invalidate complete performance; no invented fills","Historical fees fixed at 0.03%/10% cap plus GST, actual schedule unverified","No exchange margin or liquidation simulation; closed-trade drawdown only","Not an exact replica of earlier Delta Algo Builder strategy; tests expected-move strikes and IV/RV"],"variants":summary}
           (root/"summary.json").write_text(json.dumps(report,indent=2))
+          (root/"coverage.json").write_text(json.dumps(diagnostics,indent=2))
+          (root/"incomplete.json").write_text(json.dumps(incomplete,indent=2))
           if records:
               with (root/"trades.csv").open("w") as f:
                   w=csv.DictWriter(f,fieldnames=list(records[0]));w.writeheader();w.writerows(records)
           for row in summary: print(json.dumps(row),flush=True)
-          if not records: raise SystemExit("No completed pilot trades")
+          if not any(r["source"]=="traded" for r in records): raise SystemExit("No completed traded-price pilot trades; see diagnostics, mark proxy is not a substitute")
           PY
       - name: Upload pilot report
         if: always()
