@@ -1,0 +1,171 @@
+name: BTC options January 2025 pilot
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/btc-options-pilot.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Run isolated options research pilot
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime as dt, json, csv, math, statistics, pathlib, time, urllib.request, urllib.parse
+          from urllib.error import HTTPError
+          from collections import Counter
+          from concurrent.futures import ThreadPoolExecutor
+          root=pathlib.Path("options-pilot"); root.mkdir(exist_ok=True)
+          UTC=dt.timezone.utc
+          def stamp(d,h=0,m=0):
+              return int(dt.datetime.combine(d,dt.time(h,m),UTC).timestamp())
+          base="https://api.india.delta.exchange/v2/history/candles"
+          def candles(symbol,start,end,res="1m"):
+              q=urllib.parse.urlencode(dict(symbol=symbol,start=start,end=end,resolution=res))
+              for attempt in range(4):
+                  try:
+                      req=urllib.request.Request(base+"?"+q,headers={"Accept":"application/json","User-Agent":"btc-options-pilot/1.0"})
+                      with urllib.request.urlopen(req,timeout=20) as r: j=json.load(r)
+                      if j.get("success") is not True or not isinstance(j.get("result"),list): raise ValueError(str(j)[:250])
+                      data={}
+                      for x in j["result"]:
+                          t=int(x["time"])
+                          if t in data or not start<=t<=end: raise ValueError("duplicate/outside candle")
+                          o,c,h,l=[float(x[k]) for k in ("open","close","high","low")]
+                          if not all(math.isfinite(p) for p in (o,c,h,l)) or min(o,c,h,l)<0 or l>min(o,c) or h<max(o,c): raise ValueError("invalid OHLC")
+                          data[t]=(o,c)
+                      return data
+                  except HTTPError as e:
+                      if e.code not in (429,500,502,503,504): raise
+                      if attempt==3: raise
+                  except (TimeoutError, OSError, ValueError):
+                      if attempt==3: raise
+                  time.sleep(2**attempt)
+          def N(x): return .5*(1+math.erf(x/math.sqrt(2)))
+          def straddle(f,k,t,v):
+              a=v*math.sqrt(t)
+              d1=math.log(f/k)/a+a/2; d2=d1-a
+              return f*(2*N(d1)-1)-k*(2*N(d2)-1)
+          def implied(f,k,t,p):
+              if p<=abs(f-k) or p>=f+k: return None
+              lo,hi=.0001,5.
+              if not straddle(f,k,t,lo)<=p<=straddle(f,k,t,hi): return None
+              for _ in range(50):
+                  mid=(lo+hi)/2
+                  if straddle(f,k,t,mid)<p: lo=mid
+                  else: hi=mid
+              return (lo+hi)/2
+          # Fixed a priori pilot grid. Compare all versions on the same January dates.
+          variants=[(distance,ratio,mode,slip) for distance in (1.,1.5) for ratio in (0.,1.2) for mode in ("scheduled","tp50_sl100") for slip in (0.,.01)]
+          labels={v:f"em{v[0]}_ivrv{v[1]}_{v[2]}_slip{v[3]}" for v in variants}
+          counters={v:Counter() for v in variants}; records=[]
+          first=dt.date(2025,1,1)
+          for i in range(31):
+              day=first+dt.timedelta(days=i)
+              if day.weekday()>=5: continue
+              expiry=day+dt.timedelta(days=1)
+              en=stamp(day,12,30); ex=stamp(expiry,11,30); settle=stamp(expiry,12)
+              # Historical BTC perpetual is a disclosed proxy for option forward.
+              hour=stamp(day,12); hs=candles("BTCUSD",hour-168*3600,hour-3600,"1h")
+              timestamps=list(range(hour-168*3600,hour,3600))
+              spot=candles("BTCUSD",en-60,ex)
+              if not all(t in hs and hs[t][1]>0 for t in timestamps) or en-60 not in spot:
+                  for v in variants: counters[v]["missing_underlying"]+=1
+                  continue
+              returns=[math.log(hs[b][1]/hs[a][1]) for a,b in zip(timestamps,timestamps[1:])]
+              rv=statistics.stdev(returns)*math.sqrt(365*24)
+              f=spot[en-60][1]; T=(settle-en)/(365*86400); atm=round(f/1000)*1000
+              suffix=expiry.strftime("%d%m%y")
+              def symbol(kind,k): return f"{kind}-BTC-{k}-{suffix}"
+              cache={}
+              def load(symbols):
+                  todo=sorted(set(symbols)-set(cache))
+                  with ThreadPoolExecutor(max_workers=3) as pool:
+                      for s,data in zip(todo,pool.map(lambda s:candles(s,en-60,ex),todo)): cache[s]=data
+              atms=["MARK:"+symbol(k,atm) for k in ("C","P")]
+              load(atms)
+              if not all(en-60 in cache[s] for s in atms) or rv<=0:
+                  for v in variants: counters[v]["missing_atm_or_rv"]+=1
+                  continue
+              em=sum(cache[s][en-60][1] for s in atms)
+              iv=implied(f,atm,T,em)
+              if iv is None or em<=0:
+                  for v in variants: counters[v]["invalid_iv"]+=1
+                  continue
+              # Use listed-grid candidates determined exclusively before entry; never substitute with hindsight.
+              legs_by_distance={}
+              for distance in (1.,1.5):
+                  put=math.floor((f-distance*em)/1000)*1000
+                  call=math.ceil((f+distance*em)/1000)*1000
+                  legs_by_distance[distance]=[(symbol("P",put-1000),1),(symbol("P",put),-1),(symbol("C",call),-1),(symbol("C",call+1000),1)]
+              load([p+s for legs in legs_by_distance.values() for s,_ in legs for p in ("","MARK:")])
+              def execution(legs,t,opening,slip):
+                  if t not in spot or not all(t in cache[s] and cache[s][t][0]>0 for s,_ in legs): return None
+                  raw=[]; fees=0
+                  for s,side in legs:
+                      p=cache[s][t][0]*(1+side*(1 if opening else -1)*slip)
+                      raw.append(p)
+                      # Fixed standard historical fee assumption: notional 0.03%, cap 10%, plus GST.
+                      fees+=min(spot[t][0]*.0003,p*.10)*.001*1.18
+                  return raw,fees
+              for v in variants:
+                  dist,threshold,mode,slip=v; ctr=counters[v]; ctr["eligible_dates"]+=1
+                  if iv/rv<threshold: ctr["filter_rejected"]+=1; continue
+                  legs=legs_by_distance[dist]
+                  e=execution(legs,en,True,slip)
+                  if e is None: ctr["missing_entry"]+=1; continue
+                  ep,ef=e
+                  credit=-sum(side*p for (_,side),p in zip(legs,ep))*.001
+                  if not 0<credit<1: ctr["invalid_credit"]+=1; continue
+                  exit_t=ex; reason="scheduled"
+                  if mode!="scheduled":
+                      missing_mark=False
+                      for t in range(en,ex,60):
+                          if not all(t in cache["MARK:"+s] for s,_ in legs):
+                              missing_mark=True; break
+                          mark=sum(side*cache["MARK:"+s][t][1] for s,side in legs)*.001
+                          gross=credit+mark
+                          if gross>=.5*credit or gross<=-credit:
+                              exit_t=t+60; reason="tp" if gross>=.5*credit else "sl"; break
+                      if missing_mark: ctr["missing_mark_path"]+=1; continue
+                  # No fabricated price: retry after exit signal only, up to five minutes, capped at planned exit.
+                  x=None
+                  for t in range(exit_t,min(exit_t+300,ex)+1,60):
+                      x=execution(legs,t,False,slip)
+                      if x is not None: exit_t=t; break
+                  if x is None: ctr["missing_exit_unresolved"]+=1; continue
+                  xp,xf=x
+                  gross=credit+sum(side*p for (_,side),p in zip(legs,xp))*.001
+                  net=gross-ef-xf
+                  ctr["completed"]+=1
+                  records.append(dict(variant=labels[v],day=day.isoformat(),expiry=expiry.isoformat(),entry_utc=en,exit_utc=exit_t,iv=iv,rv=rv,expected_move=em,legs=json.dumps(legs),entry_prices=json.dumps(ep),exit_prices=json.dumps(xp),credit=credit,gross=gross,fees=ef+xf,net=net,reason=reason))
+              print(day, "series",len(cache),"IV/RV",round(iv/rv,3),"completed to date",len(records),flush=True)
+          summary=[]
+          for v in variants:
+              rr=[r for r in records if r["variant"]==labels[v]]
+              pnl=[r["net"] for r in rr]; wins=sum(x>0 for x in pnl); losses=sum(x<0 for x in pnl)
+              gp=sum(x for x in pnl if x>0); gl=-sum(x for x in pnl if x<0)
+              eq=peak=100.; dd=0.
+              for x in pnl:
+                  eq+=x; peak=max(peak,eq); dd=max(dd,(peak-eq)/peak*100)
+              summary.append(dict(variant=labels[v],**dict(counters[v]),trades=len(rr),wins=wins,losses=losses,net_usd=sum(pnl),gross_usd=sum(r["gross"] for r in rr),fees_usd=sum(r["fees"] for r in rr),pf=gp/gl if gl else None,closed_trade_dd_pct=dd))
+          report={"scope":"January 2025 weekdays, next daily expiry, fixed one lot per leg, 100 USD reference balance","limitations":["Pilot only; not annual evidence","Perpetual used as forward proxy; model IV assumes zero rates","No historical bid/ask; synchronous minute opens and fixed 0/1% adverse premium slippage are assumptions","Missing fills are counted and excluded from completed-trade PnL; unresolved exits invalidate complete performance","Historical fees fixed at 0.03%/10% cap plus GST, actual schedule unverified","No exchange margin or liquidation simulation; closed-trade drawdown only","Not an exact replica of earlier Delta Algo Builder strategy; tests expected-move strikes and IV/RV"],"variants":summary}
+          (root/"summary.json").write_text(json.dumps(report,indent=2))
+          if records:
+              with (root/"trades.csv").open("w") as f:
+                  w=csv.DictWriter(f,fieldnames=list(records[0]));w.writeheader();w.writerows(records)
+          for row in summary: print(json.dumps(row),flush=True)
+          if not records: raise SystemExit("No completed pilot trades")
+          PY
+      - name: Upload pilot report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: btc-options-january-2025-pilot
+          path: options-pilot/
+          retention-days: 7
+          if-no-files-found: warn
