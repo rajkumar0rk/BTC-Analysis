@@ -1,0 +1,153 @@
+"""Frozen ETH 15m entry, exit-only grid. Research; no trading."""
+import os
+from pathlib import Path
+from itertools import product
+from numba import njit
+import numpy as np
+import pandas as pd
+import json
+YEAR=int(os.environ["REPLAY_YEAR"])
+source=(Path(__file__).parent/"replay.py").read_text().split("wallet=100.;peak=100.")[0]
+if YEAR==2026:
+    source=source.replace('START=pd.Timestamp("2025-01-01"','START=pd.Timestamp("2026-01-01"').replace('END=pd.Timestamp("2026-01-01"','END=pd.Timestamp("2026-11-28 20:12"').replace('frames=[pd.read_csv(warmfile)]','frames=[]').replace('p.name<"2025-01.csv.gz" or p.name>"2025-12.csv.gz"','p.name<"2025-12.csv.gz" or p.name>"2026-11.csv.gz"')
+source=source.replace('side=side,signal_close=float(x.close),stop_distance_points','side=side,signal_close=float(x.close),atr14=float(x.atr14),stop_distance_points')
+exec(compile(source,"baseline_data_loader","exec"))
+assert cv==.01 and tick==.05, "Product specification differs from prior replay"
+idx=idx[idx>=START]
+tr=trade.loc[idx,["open","high","low","close"]].to_numpy(dtype=np.float64)
+mk=mark.loc[idx,["open","high","low","close"]].to_numpy(dtype=np.float64)
+N=len(idx)
+prevdir=np.zeros(N,np.int8); currdir=np.zeros(N,np.int8); side=np.zeros(N,np.int8)
+sclose=np.zeros(N); atr=np.zeros(N)
+for stamp,(prev,d,s) in signals.items():
+    i=int((stamp-START).total_seconds()//60)
+    if i<0 or i>=N:continue
+    prevdir[i]=prev;currdir[i]=d
+    if s:side[i]=1 if s["side"]=="buy" else -1;sclose[i]=s["signal_close"];atr[i]=s["atr14"]
+months=idx.tz_convert("Asia/Kolkata").month.to_numpy(dtype=np.int64)-1
+nmonths=int(months[-1]+1)
+lowfirst=(tr[:,3]>tr[:,0])|((tr[:,3]==tr[:,0])&(tr[:,0]-tr[:,2]<=tr[:,1]-tr[:,0]))
+@njit
+def risk(e,qty,z,wallet):
+    after=wallet-qty*e*.00059
+    liq=(qty*e-after)/(qty*(1-.0075)) if z==1 else (qty*e+after)/(qty*(1+.0075))
+    if liq<=0:return 0.,0.
+    near=math.ceil((liq+.2)/.05)*.05 if z==1 else math.floor((liq-.2)/.05)*.05
+    if (near-e)*z>=0:near=0.
+    return liq,near
+@njit
+def replay(mode,a,b,atrmult,cap):
+    wallet=100.;peak=100.;dd=0.;z=0;entry=0.;qty=0.;et=0.;ef=0.
+    stop=0.;liq=0.;pre=0.;act=0.;dist=0.;best=0.;active=False
+    wins=0;losses=0;flat=0;gp=0.;gl=0.;fees=0.;skips=0;price_skips=0;liqs=0
+    trail_exits=0;atr_exits=0;flip_exits=0;pre_exits=0
+    mend=np.zeros(nmonths); mcounts=np.zeros(nmonths,np.int64);eq=100.
+    for i in range(N):
+        mon=months[i]; op=tr[i,0]; mo=mk[i,0]
+        # Four observed price nodes, with entry/flip at first node after existing stop check.
+        for k in range(4):
+            ix=0 if k==0 else (3 if k==3 else (2 if lowfirst[i] else 1) if k==1 else (1 if lowfirst[i] else 2))
+            px=tr[i,ix];mp=mk[i,ix]
+            close_reason=0; fill=px; xt=i*60.+k*20.
+            if z!=0:
+                if k==0:
+                    e=wallet+(px-entry)*qty*z;peak=max(peak,e);dd=max(dd,1-e/peak)
+                    if liq>0 and (mp-liq)*z<=0:close_reason=5
+                    elif (mp-stop)*z<=0:close_reason=4 if pre>0 and (stop-pre)*z<=.025 else 1 if active else 2
+                else:
+                    previx=0 if k==1 else (2 if lowfirst[i] else 1) if k==2 else (1 if lowfirst[i] else 2)
+                    pm=mk[i,previx]; pp=tr[i,previx]
+                    if (mp-pm)*z<0 and (mp-stop)*z<=0:
+                        barrier=stop;close_reason=4 if pre>0 and (stop-pre)*z<=.025 else 1 if active else 2
+                        if liq>0 and (liq-barrier)*z>0:barrier=liq;close_reason=5
+                        f=max(0.,min(1.,(barrier-pm)/(mp-pm)))
+                        fill=pp+(px-pp)*f;xt=i*60.+(k-1+f)*20.
+                        e=wallet+(fill-entry)*qty*z;peak=max(peak,e);dd=max(dd,1-e/peak)
+                if close_reason==0:
+                    if mode!=3 and (mp-entry)*z>=act:active=True
+                    if active:
+                        if (mp-best)*z>0:best=mp
+                        target=entry+z*dist if mode==1 else best-z*dist
+                        if (target-stop)*z>0:stop=target
+                    if k==0 and ((z==1 and prevdir[i]==-1 and currdir[i]==1) or (z==-1 and prevdir[i]==1 and currdir[i]==-1)):
+                        close_reason=3
+            # Close at node or interpolated barrier.
+            if close_reason!=0:
+                gross=(fill-entry)*qty*z
+                exitfee=0. if xt-et<=1800 or close_reason==5 else qty*fill*.00059
+                penalty=qty*fill*.00059 if close_reason==5 else 0.
+                before=wallet;wallet=max(0.,wallet+gross-exitfee-penalty)
+                net=wallet-before-ef;fees+=ef+exitfee+penalty
+                if net>0:wins+=1;gp+=net
+                elif net<0:losses+=1;gl-=net
+                else:flat+=1
+                mcounts[mon]+=1
+                if close_reason==1:trail_exits+=1
+                elif close_reason==2:atr_exits+=1
+                elif close_reason==3:flip_exits+=1
+                elif close_reason==4:pre_exits+=1
+                else:liqs+=1
+                z=0
+            if k==0 and z==0 and close_reason!=3 and side[i]!=0:
+                if abs(op-sclose[i])/sclose[i]>.002:price_skips+=1
+                else:
+                    contracts=math.floor(1000./(op*.01)+1e-10); q=contracts*.01;notional=q*op;fee=notional*.00059
+                    if contracts<1 or wallet<notional*.01+fee:skips+=1
+                    else:
+                        z=side[i];entry=op;qty=q;et=i*60.;ef=fee;active=False;best=entry
+                        sd=max(.05,round(atrmult*atr[i]/.05)*.05)
+                        if cap>0:sd=min(sd,entry*cap)
+                        stop=math.ceil((entry-z*sd-1e-9)/.05)*.05 if z==1 else math.floor((entry-z*sd+1e-9)/.05)*.05
+                        liq,pre=risk(entry,qty,z,wallet)
+                        if pre>0 and (pre-stop)*z>0:stop=pre
+                        if mode==2:act=max(.05,round(a*atr[i]/.05)*.05);dist=max(.05,round(b*atr[i]/.05)*.05)
+                        else:act=max(.05,round(entry*a/.05)*.05);dist=max(.05,round(entry*b/.05)*.05)
+                        wallet-=ef
+                        # same entry-minute mark check as baseline; rare immediate stop.
+                        cause=5 if liq>0 and (mo-liq)*z<=0 else (4 if pre>0 and (stop-pre)*z<=.025 else 2) if (mo-stop)*z<=0 else 0
+                        if cause:
+                            penalty=qty*op*.00059 if cause==5 else 0.
+                            before=wallet;wallet=max(0.,wallet-penalty);net=wallet-before-ef
+                            losses+=1;gl-=net;fees+=ef+penalty;mcounts[mon]+=1
+                            if cause==5:liqs+=1
+                            elif cause==4:pre_exits+=1
+                            else:atr_exits+=1
+                            z=0
+                        elif mode!=3 and (mo-entry)*z>=act:
+                            active=True;best=mo
+                            target=entry+z*dist if mode==1 else best-z*dist
+                            if (target-stop)*z>0:stop=target
+            if k>0 and z!=0:
+                e=wallet+(px-entry)*qty*z;peak=max(peak,e);dd=max(dd,1-e/peak)
+            if z==0 and k>0:break
+        eq=wallet+(tr[i,3]-entry)*qty*z if z!=0 else wallet
+        peak=max(peak,eq);dd=max(dd,1-eq/peak);mend[mon]=eq
+    mpnl=mend.copy()
+    for j in range(nmonths-1,0,-1):mpnl[j]-=mend[j-1]
+    mpnl[0]-=100.
+    return (eq-100,wins,losses,flat,gp/gl if gl>0 else 999.,dd*100,fees,skips,price_skips,liqs,trail_exits,atr_exits,flip_exits,pre_exits,int(z!=0),mpnl,mcounts)
+# Frozen, coarse symmetric grid; no calendar/direction overrides.
+# Mode 0: percent trailing; mode 1: percent fixed lock; mode 2: ATR trailing; mode 3: no trail, flip/stop only.
+stops=[(m,c) for m,c in product([.75,1.,1.5,2.],[0.,.0035,.005,.0075,.01])]
+exits=[(0,a,b) for a,b in product([.001875,.0025,.00375,.005,.0075,.01],[.000625,.00125,.001875,.0025,.00375,.005]) if b<a]
+exits += [(1,a,b) for a,b in product([.0025,.00375,.005,.0075,.01],[.00118,.0015,.002,.003]) if b<a]
+exits += [(2,a,b) for a,b in product([.25,.5,.75,1.],[.125,.25,.5,.75]) if b<a]
+exits += [(3,0.,0.)]
+rows=[];monthly=[]
+out=Path("eth_demo_grid_output");out.mkdir(exist_ok=True)
+for mode,a,b,am,cap in [(0,.001875,.000625,2.,0.)]+[(m,a,b,am,cap) for (m,a,b),(am,cap) in product(exits,stops) if (m,a,b,am,cap)!=(0,.001875,.000625,2.,0.)]:
+    key=f"{mode}:{a:g}:{b:g}:{am:g}:{cap:g}"
+    r=replay(mode,a,b,am,cap)
+    net,w,l,flat,pf,dd,fees,skip,ps,liq,te,ae,fe,pe,op,mp,mc=r
+    row=dict(id=key,mode=["percent_trail","fixed_profit_lock","atr_trail","flip_stop_only"][mode],activation=a,distance_or_lock=b,atr_stop=am,max_stop_pct=cap*100,net=net,trades=w+l+flat,wins=w,losses=l,win_rate=w/max(1,w+l+flat),pf=pf,dd=dd,fees=fees,balance_skips=skip,price_skips=ps,liq=liq,profitable_months=int((mp>1e-8).sum()),months=nmonths,worst_month=float(mp.min()),trail_exits=te,atr_exits=ae,flip_exits=fe,preliq_exits=pe,open_position=op)
+    if not rows:
+        print("BASELINE_PARITY",YEAR,json.dumps(row),flush=True)
+        expected=(-93.32519483101385,247) if YEAR==2025 else (-92.4062267070699,242)
+        assert abs(net-expected[0])<.02 and row["trades"]==expected[1], "Baseline parity failed"
+    rows.append(row)
+    for j in range(nmonths):monthly.append(dict(id=key,month=f"{YEAR}-{j+1:02}",net=float(mp[j]),trades=int(mc[j])))
+    if len(rows)%100==0:print("GRID_PROGRESS",YEAR,len(rows),flush=True)
+df=pd.DataFrame(rows);df.to_csv(out/f"summary_{YEAR}.csv",index=False)
+pd.DataFrame(monthly).to_csv(out/f"monthly_{YEAR}.csv",index=False)
+print("GRID_COMPLETE",YEAR,len(df),flush=True)
+print("TOP_YEAR",df.sort_values(["profitable_months","net"],ascending=False).head(10).to_json(orient="records"),flush=True)
