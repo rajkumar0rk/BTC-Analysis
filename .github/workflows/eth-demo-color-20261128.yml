@@ -25,3 +25,5 @@ jobs:
         with:
           name: eth-demo-color-2026
           path: eth_demo_color_output/
+
+# Read-only research replay; no production deployment.
