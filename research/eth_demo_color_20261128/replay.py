@@ -11,9 +11,9 @@ from preliq import effective_stop
 ROOT=Path("data/delta_india/ETHUSD")
 OUT=Path("eth_demo_color_output"); OUT.mkdir(exist_ok=True)
 COLS=["open","high","low","close","volume"]
-START=pd.Timestamp("2026-11-01",tz="Asia/Kolkata").tz_convert("UTC")
+START=pd.Timestamp("2025-01-01",tz="Asia/Kolkata").tz_convert("UTC")
 WARM=START-pd.Timedelta(days=12)
-END=pd.Timestamp("2026-11-28 20:12",tz="Asia/Kolkata").tz_convert("UTC")
+END=pd.Timestamp("2026-01-01",tz="Asia/Kolkata").tz_convert("UTC")
 BASE="https://api.india.delta.exchange"
 session=requests.Session()
 def get(path,params=None):
@@ -25,9 +25,10 @@ def get(path,params=None):
             if n==3:raise
             time.sleep(2**n)
 def read(folder,symbol):
-    frames=[]
+    warmfile=ROOT.parent/"2024_recovery_candidates/ETHUSD/2024-12"/("trade_1m.csv.gz" if symbol=="ETHUSD" else "mark_1m.csv.gz")
+    frames=[pd.read_csv(warmfile)]
     for p in sorted(folder.glob("*.csv.gz")):
-        if p.name<"2026-10.csv.gz" or p.name>"2026-11.csv.gz":continue
+        if p.name<"2025-01.csv.gz" or p.name>"2025-12.csv.gz":continue
         x=pd.read_csv(p)
         if "time" not in x:raise ValueError(str(x.columns))
         frames.append(x)
@@ -56,6 +57,7 @@ trade=read(ROOT/"1m","ETHUSD")
 mark=read(ROOT/"institutional/history/mark_1m","MARK:ETHUSD")
 idx=trade.index.intersection(mark.index)
 actual_end=idx[-1]+pd.Timedelta(minutes=1)
+assert idx[0] == WARM and actual_end == END, "Incomplete requested coverage"
 assert idx.equals(pd.date_range(idx[0],idx[-1],freq="min",tz="UTC")), "Non-contiguous common history"
 trade=trade.loc[idx];mark=mark.loc[idx]
 print("COVERAGE",str(idx[0]),str(actual_end),"requested",str(END),flush=True)

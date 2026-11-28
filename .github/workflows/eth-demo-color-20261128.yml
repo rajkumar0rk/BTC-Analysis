@@ -1,4 +1,4 @@
-name: ETH Demo 15M Color November 2026 read-only replay
+name: ETH Demo 15M Color full 2025 read-only replay
 on:
   push:
     branches: [research/eth-demo-15m-color-20261128]
@@ -15,6 +15,7 @@ jobs:
           sparse-checkout: |
             data/delta_india/ETHUSD/1m
             data/delta_india/ETHUSD/institutional/history/mark_1m
+            data/delta_india/2024_recovery_candidates/ETHUSD/2024-12
             research/eth_demo_color_20261128
       - uses: actions/setup-python@v5
         with:
@@ -23,7 +24,7 @@ jobs:
       - run: python research/eth_demo_color_20261128/replay.py
       - uses: actions/upload-artifact@v4
         with:
-          name: eth-demo-color-november-2026
+          name: eth-demo-color-2025
           path: eth_demo_color_output/
 
 # Read-only research replay; no production deployment.
