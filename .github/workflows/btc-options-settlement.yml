@@ -1,0 +1,239 @@
+name: BTC options settlement and credit spread pilot
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/btc-options-settlement.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Run expiry accounting and independent spread tests
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime as dt, json, csv, math, statistics, pathlib, time, urllib.request, urllib.parse
+          from urllib.error import HTTPError
+          from collections import Counter
+          from concurrent.futures import ThreadPoolExecutor
+          root=pathlib.Path("options-settlement"); root.mkdir(exist_ok=True)
+          UTC=dt.timezone.utc
+          def stamp(d,h=0,m=0):
+              return int(dt.datetime.combine(d,dt.time(h,m),UTC).timestamp())
+          base="https://api.india.delta.exchange/v2/history/candles"
+          def candles(symbol,start,end,res="1m"):
+              q=urllib.parse.urlencode(dict(symbol=symbol,start=start,end=end,resolution=res))
+              for attempt in range(4):
+                  try:
+                      req=urllib.request.Request(base+"?"+q,headers={"Accept":"application/json","User-Agent":"btc-options-pilot/1.0"})
+                      with urllib.request.urlopen(req,timeout=20) as r: j=json.load(r)
+                      if j.get("success") is not True or not isinstance(j.get("result"),list): raise ValueError(str(j)[:250])
+                      data={}
+                      for x in j["result"]:
+                          t=int(x["time"])
+                          if t in data or not start<=t<=end: raise ValueError("duplicate/outside candle")
+                          o,c,h,l=[float(x[k]) for k in ("open","close","high","low")]
+                          if not all(math.isfinite(p) for p in (o,c,h,l)) or min(o,c,h,l)<0 or l>min(o,c) or h<max(o,c): raise ValueError("invalid OHLC")
+                          data[t]=(o,c,float(x.get("volume") or 0))
+                      return data
+                  except HTTPError as e:
+                      if e.code not in (429,500,502,503,504): raise
+                      if attempt==3: raise
+                  except (TimeoutError, OSError, ValueError):
+                      if attempt==3: raise
+                  time.sleep(2**attempt)
+          def N(x): return .5*(1+math.erf(x/math.sqrt(2)))
+          def straddle(f,k,t,v):
+              a=v*math.sqrt(t)
+              d1=math.log(f/k)/a+a/2; d2=d1-a
+              return f*(2*N(d1)-1)-k*(2*N(d2)-1)
+          def implied(f,k,t,p):
+              if p<=abs(f-k) or p>=f+k: return None
+              lo,hi=.0001,5.
+              if not straddle(f,k,t,lo)<=p<=straddle(f,k,t,hi): return None
+              for _ in range(50):
+                  mid=(lo+hi)/2
+                  if straddle(f,k,t,mid)<p: lo=mid
+                  else: hi=mid
+              return (lo+hi)/2
+          # Expiry-only pilot; no future prices used for selection. One position per family at a time.
+          def public(path,params=None):
+              url="https://api.india.delta.exchange/v2/"+path
+              if params: url+="?"+urllib.parse.urlencode(params)
+              for i in range(3):
+                  try:
+                      req=urllib.request.Request(url,headers={"Accept":"application/json","User-Agent":"btc-options-settlement-research/1.0"})
+                      with urllib.request.urlopen(req,timeout=15) as r: j=json.load(r)
+                      if j.get("success") is not True: return None
+                      return j
+                  except HTTPError as e:
+                      if e.code in (400,404,422): return None
+                      if i==2: raise
+                  except OSError:
+                      if i==2: raise
+                  time.sleep(2**i)
+          def product(sym):
+              j=public("products/"+urllib.parse.quote(sym,safe=""))
+              if not j: return None
+              r=j.get("result")
+              return r if isinstance(r,dict) and r.get("symbol")==sym else None
+          def parse_ts(v):
+              if isinstance(v,(int,float)): return int(v)
+              try: return int(dt.datetime.fromisoformat(str(v).replace("Z","+00:00")).timestamp())
+              except (ValueError,TypeError): return None
+          def settlement(sym,settle):
+              p=product(sym)
+              if not p: return None,"product_unavailable"
+              try:
+                  value=float(p["settlement_price"])
+                  if not math.isfinite(value) or value<0 or parse_ts(p.get("settlement_time"))!=settle: return None,"invalid_settlement"
+                  if abs(float(p["contract_value"])-.001)>1e-12: return None,"unexpected_multiplier"
+                  return value,"official"
+              except (KeyError,TypeError,ValueError): return None,"missing_settlement"
+          def fee(s,p,slab):
+              rate,cap=(.0003,.10) if slab=="standard" else (.0001,.035)
+              return min(s*rate,p*cap)*.001*1.18
+          variants=[(freq,family,distance,threshold,slip,slab) for freq in ("daily","weekly") for family in ("condor","bull_put","bear_call") for distance in (1.,1.5) for threshold in (0.,1.2) for slip in (0.,.01) for slab in ("standard","reduced")]
+          labels={v:"_".join(map(str,v)) for v in variants}
+          counts={v:Counter() for v in variants}; records=[]; issues=[]; coverage=[]
+          for freq in ("daily","weekly"):
+              for i in range(31):
+                  day=dt.date(2025,1,1)+dt.timedelta(days=i)
+                  if day.weekday()>=5 or (freq=="weekly" and day.weekday()!=0): continue
+                  expiry=day+dt.timedelta(days=1 if freq=="daily" else 4)
+                  en=stamp(day,12,30); settle=stamp(expiry,12)
+                  # January pilot entries can settle in February; assign results to expiry in ledger.
+                  vv=[v for v in variants if v[0]==freq]
+                  for v in vv: counts[v]["scheduled_dates"]+=1
+                  hour=stamp(day,12)
+                  hs=candles("BTCUSD",hour-168*3600,hour-3600,"1h")
+                  ts=list(range(hour-168*3600,hour,3600))
+                  spot=candles("BTCUSD",en-60,en+1800)
+                  settle_spot=candles("BTCUSD",settle-60,settle-60)
+                  if not all(t in hs and hs[t][1]>0 for t in ts) or en-60 not in spot or settle-60 not in settle_spot:
+                      for v in vv: counts[v]["missing_underlying"]+=1
+                      continue
+                  rv=statistics.stdev([math.log(hs[b][1]/hs[a][1]) for a,b in zip(ts,ts[1:])])*math.sqrt(365*24)
+                  f=spot[en-60][1]; T=(settle-en)/(365*86400); suffix=expiry.strftime("%d%m%y")
+                  def symbol(kind,k): return f"{kind}-BTC-{k}-{suffix}"
+                  pre={}; traded={}; finals={}
+                  def probe(symbols):
+                      todo=sorted(set(symbols)-set(pre))
+                      with ThreadPoolExecutor(max_workers=4) as pool:
+                          for sym,data in zip(todo,pool.map(lambda sym:candles("MARK:"+sym,en-300,en-60),todo)):
+                              pre[sym]=data
+                  def select(target,kinds,direction=0):
+                      grid=range(max(100,math.floor((target-1500)/100)*100),math.ceil((target+1500)/100)*100+1,100)
+                      candidates=sorted((k for k in grid if not direction or (k-target)*direction>=0),key=lambda k:(abs(k-target),k))
+                      for i in range(0,len(candidates),4):
+                          batch=candidates[i:i+4]
+                          probe([symbol(kind,k) for k in batch for kind in kinds])
+                          for k in batch:
+                              if all(en-60 in pre[symbol(kind,k)] and pre[symbol(kind,k)][en-60][1]>0 for kind in kinds): return k
+                      return None
+                  atm=select(f,("C","P"))
+                  if atm is None or rv<=0:
+                      for v in vv: counts[v]["missing_atm"]+=1
+                      continue
+                  em=sum(pre[symbol(k,atm)][en-60][1] for k in ("C","P")); iv=implied(f,atm,T,em)
+                  if iv is None or em<=0:
+                      for v in vv: counts[v]["invalid_iv"]+=1
+                      continue
+                  pairs={}
+                  for dist in (1.,1.5):
+                      for kind,direction in (("P",-1),("C",1)):
+                          short=select(f+direction*dist*em,(kind,),direction)
+                          if short is None: continue
+                          # Constant target width, nearest existing outward strike; actual width recorded.
+                          long=select(short+direction*1000,(kind,),direction)
+                          if long is not None: pairs[dist,kind]=[(symbol(kind,long),1),(symbol(kind,short),-1)]
+                  syms=sorted({s for legs in pairs.values() for s,_ in legs})
+                  with ThreadPoolExecutor(max_workers=3) as pool:
+                      for s,data in zip(syms,pool.map(lambda s:candles(s,en-300,en+1800),syms)): traded[s]=data
+                  # Only actual positive-volume candles can be entry/abort execution proxies.
+                  # No entry-time decisions may use the settlement data.
+                  with ThreadPoolExecutor(max_workers=3) as pool:
+                      for s,out in zip(syms,pool.map(lambda s:settlement(s,settle),syms)): finals[s]=out
+                  coverage.append(dict(freq=freq,day=str(day),expiry=str(expiry),iv_rv=iv/rv,expected_move=em,probes=len(pre),settlements=finals))
+                  def fill(s,side,start,deadline,slip,slab):
+                      for t in range(start,deadline+1,60):
+                          row=traded[s].get(t)
+                          if row and row[0]>0 and row[2]>0 and t in spot:
+                              p=row[0]*(1+side*slip)
+                              return t,p,fee(spot[t][0],p,slab)
+                      return None
+                  for v in vv:
+                      _,family,dist,threshold,slip,slab=v; c=counts[v]
+                      if iv/rv<threshold: c["filter_rejected"]+=1; continue
+                      kinds=("P","C") if family=="condor" else ("P",) if family=="bull_put" else ("C",)
+                      if any((dist,k) not in pairs for k in kinds): c["missing_strikes"]+=1; continue
+                      legs=[leg for k in kinds for leg in pairs[dist,k]]
+                      widths=[abs(int(pairs[dist,k][0][0].split("-")[2])-int(pairs[dist,k][1][0].split("-")[2])) for k in kinds]
+                      indicative=-sum(side*pre[s][en-60][1] for s,side in legs)
+                      if not 0<indicative<max(widths): c["invalid_indicative_credit"]+=1; continue
+                      # Require recent actual trading activity before submitting orders (not future volume).
+                      if not all(any(en-300<=t<en and p[2]>0 for t,p in traded[s].items()) for s,_ in legs):
+                          c["preentry_liquidity_rejected"]+=1; continue
+                      filled={}; cursor=en
+                      for group in (1,-1):
+                          group_indices=[i for i,(_,side) in enumerate(legs) if side==group]
+                          for i in group_indices:
+                              s,side=legs[i]
+                              a=fill(s,side,cursor,en+900,slip,slab)
+                              if a: filled[i]=a
+                          if any(i not in filled for i in group_indices): break
+                          cursor=max(filled[i][0] for i in group_indices)+60
+                      if not filled: c["no_fill"]+=1; continue
+                      complete=len(filled)==len(legs); c["full_entry" if complete else "partial_entry"]+=1
+                      # Abort partial positions, covering shorts before selling protection.
+                      exits={}; abort_failed=False
+                      if not complete:
+                          cursor=en+960
+                          for group in (-1,1):
+                              ids=[i for i in filled if legs[i][1]==group]
+                              if not ids: continue
+                              for i in ids:
+                                  s,side=legs[i]
+                                  a=fill(s,-side,cursor,en+1800,slip,slab)
+                                  if a: exits[i]=(*a,"abort")
+                              if any(i not in exits for i in ids):
+                                  abort_failed=True; break
+                              cursor=max(exits[i][0] for i in ids)+60
+                      # All residual legs settle at the official product settlement price. No mark replacement.
+                      for i in filled:
+                          if i in exits: continue
+                          s,side=legs[i]; p,status=finals[s]
+                          if p is None: continue
+                          exits[i]=(settle,p,fee(settle_spot[settle-60][1],p,slab),"official_settlement")
+                      if len(exits)!=len(filled):
+                          c["unresolved"]+=1
+                          issues.append(dict(variant=labels[v],day=str(day),legs=legs,filled=filled,exits=exits,settlement=finals))
+                          continue
+                      gross=sum(legs[i][1]*(exits[i][1]-a[1]) for i,a in filled.items())*.001
+                      fees=sum(a[2]+exits[i][2] for i,a in filled.items()); net=gross-fees
+                      c["full_closed" if complete else "partial_closed"]+=1
+                      if abort_failed: c["partial_residual_settled"]+=1
+                      records.append(dict(variant=labels[v],freq=freq,family=family,day=str(day),expiry=str(expiry),legs=legs,widths=widths,filled=filled,exits=exits,full=complete,iv=iv,rv=rv,gross=gross,fees=fees,net=net))
+                  print("DATE",freq,day,"settlements",sum(p is not None for p,_ in finals.values()),"/",len(finals),"records",len(records),flush=True)
+          summary=[]
+          for v in variants:
+              rr=[r for r in records if r["variant"]==labels[v]]
+              pnl=[r["net"] for r in rr]; gp=sum(x for x in pnl if x>0); gl=-sum(x for x in pnl if x<0)
+              row=dict(variant=labels[v],**dict(counts[v]),closed=len(rr),wins=sum(x>0 for x in pnl),losses=sum(x<0 for x in pnl),net_usd=sum(pnl),gross_usd=sum(r["gross"] for r in rr),fees_usd=sum(r["fees"] for r in rr),pf=gp/gl if gl else None,complete=bool(rr) and counts[v]["unresolved"]==0)
+              summary.append(row); print(json.dumps(row),flush=True)
+          report={"scope":"January 2025 entry cohort, daily next-day and Monday-to-Friday weekly, expiry-only, fixed 0.001 BTC per leg","limitations":["Bounded strike search, not full catalogue","Minute opens are proxies, not verified executable bid/ask","Pre-entry 5-minute positive volume filter may reduce participation","Fee scenarios 0.03%/10% and 0.01%/3.5% plus GST; historical rates unverified; settlement fee notional uses last perpetual close proxy","No margin/liquidation or intraday drawdown simulation","Friday expiry weekly; daily entries may span weekend expiry; weekly positions span weekdays only","Partial abort residual held to official settlement if unavailable; unresolved settlement invalidates results"],"variants":summary}
+          for name,data in (("summary",report),("trades",records),("coverage",coverage),("unresolved",issues)):
+              (root/(name+".json")).write_text(json.dumps(data,indent=2))
+          if not any(r["full"] for r in records): raise SystemExit("No fully closed spreads: check settlement and entry coverage")
+          PY
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: btc-options-settlement-pilot
+          path: options-settlement/
+          retention-days: 7
+          if-no-files-found: warn
