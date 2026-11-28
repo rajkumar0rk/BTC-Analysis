@@ -1,0 +1,69 @@
+{
+  "candidate": "BTC-OI-RETEST-R8-FROZEN",
+  "source_commit": "ad2a913bfb05331bce80726addcc0591fccaf21f",
+  "source_path": "scripts/research_order_flow_v12_frozen_validation.py",
+  "original_research_run": 46159975693,
+  "comparators": [
+    "OI_EXPANSION",
+    "OI_RETEST"
+  ],
+  "selection_reason": "Original retest retained after equal-risk and sensitivity comparison; no further development-window tuning.",
+  "strategy": {
+    "instrument": "BTCUSD",
+    "window_minutes": 5,
+    "oi_increase_pct": 0.5,
+    "breakout_buffer_pct": 0.05,
+    "retest_expiry_seconds": 300,
+    "reclaim_pct": 0.05,
+    "signal_interval_seconds": 15,
+    "stop_pct": 0.5,
+    "target_pct": 1.5,
+    "max_hold_hours": 4,
+    "cooldown_seconds": 300,
+    "lot_btc": 0.001,
+    "capital_usd": 100,
+    "leverage": 1,
+    "fee_per_side": 0.00059
+  },
+  "retrospective_extension": {
+    "start_utc": "2026-11-28T13:00:00+00:00",
+    "end_utc": "2026-11-28T15:00:00+00:00",
+    "scope": "not previously replayed in R1-R11; historical extension, not prospective; no parameter changes after results"
+  },
+  "prospective": {
+    "start_utc": "2026-11-28T18:30:00+00:00",
+    "end_utc": "2026-12-28T18:30:00+00:00",
+    "days": 30,
+    "scenarios": [
+      {
+        "latency_ms": 250,
+        "slippage_points": 0,
+        "depth_fraction": 1
+      },
+      {
+        "latency_ms": 500,
+        "slippage_points": 2,
+        "depth_fraction": 0.5
+      },
+      {
+        "latency_ms": 1000,
+        "slippage_points": 5,
+        "depth_fraction": 0.25
+      }
+    ],
+    "gate": {
+      "min_closed_trades_each_scenario": 100,
+      "min_pf_each_scenario": 1.2,
+      "min_net_usd_exclusive": 0,
+      "max_observed_dd_pct": 5,
+      "max_gap_exit_fraction": 0.05,
+      "min_daily_sampling_fraction": 0.95,
+      "max_unresolved": 0,
+      "max_missing_funding_proxy_events": 0
+    },
+    "report_daily": "All dates including no-trade days; no guarantee of daily profit",
+    "rule": "No optimization using this window; no selecting winners based on intermediate results; no date exclusions; insufficient data means inconclusive. Separate independent demo reconciliation and audit required."
+  },
+  "status": "RESEARCH_ONLY_NO_LIVE_ORDERS",
+  "limitations": "Short repeated discovery sample and candidate-selection bias; funding proxies, modeled fills, gap paths unobserved. Thresholds are engineering criteria, not proof of no overfitting."
+}
