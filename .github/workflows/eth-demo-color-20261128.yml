@@ -1,4 +1,4 @@
-name: ETH Demo 15M Color 2026 read-only replay
+name: ETH Demo 15M Color November 2026 read-only replay
 on:
   push:
     branches: [research/eth-demo-15m-color-20261128]
@@ -23,7 +23,7 @@ jobs:
       - run: python research/eth_demo_color_20261128/replay.py
       - uses: actions/upload-artifact@v4
         with:
-          name: eth-demo-color-2026
+          name: eth-demo-color-november-2026
           path: eth_demo_color_output/
 
 # Read-only research replay; no production deployment.

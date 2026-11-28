@@ -11,7 +11,7 @@ from preliq import effective_stop
 ROOT=Path("data/delta_india/ETHUSD")
 OUT=Path("eth_demo_color_output"); OUT.mkdir(exist_ok=True)
 COLS=["open","high","low","close","volume"]
-START=pd.Timestamp("2026-01-01",tz="Asia/Kolkata").tz_convert("UTC")
+START=pd.Timestamp("2026-11-01",tz="Asia/Kolkata").tz_convert("UTC")
 WARM=START-pd.Timedelta(days=12)
 END=pd.Timestamp("2026-11-28 20:12",tz="Asia/Kolkata").tz_convert("UTC")
 BASE="https://api.india.delta.exchange"
@@ -27,7 +27,7 @@ def get(path,params=None):
 def read(folder,symbol):
     frames=[]
     for p in sorted(folder.glob("*.csv.gz")):
-        if p.name<"2025-12.csv.gz" or p.name>"2026-11.csv.gz":continue
+        if p.name<"2026-10.csv.gz" or p.name>"2026-11.csv.gz":continue
         x=pd.read_csv(p)
         if "time" not in x:raise ValueError(str(x.columns))
         frames.append(x)
