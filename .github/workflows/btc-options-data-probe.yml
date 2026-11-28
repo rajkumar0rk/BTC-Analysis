@@ -1,0 +1,82 @@
+name: BTC options historical data probe
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/btc-options-data-probe.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Probe Delta India historical option candles
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime as dt, json, pathlib, time, urllib.request, urllib.parse
+          from urllib.error import HTTPError
+          base = "https://api.india.delta.exchange/v2/"
+          output = pathlib.Path("options-probe")
+          output.mkdir(exist_ok=True)
+          def get(path, params):
+              url = base + path + "?" + urllib.parse.urlencode(params)
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept":"application/json","User-Agent":"btc-options-research/1.0"}), timeout=15) as r:
+                          body=json.load(r)
+                          return {"status":r.status,"success":body.get("success"),"result":body.get("result"),"error":body.get("error")}
+                  except HTTPError as e:
+                      if e.code in (429,500,502,503,504) and attempt<2:
+                          time.sleep(2**attempt)
+                          continue
+                      return {"status":e.code,"error":e.read(1000).decode(errors="replace")}
+                  except Exception as e:
+                      if attempt==2: return {"error":str(e)}
+                      time.sleep(2**attempt)
+          def epoch(day):
+              return int(dt.datetime.fromisoformat(day).replace(tzinfo=dt.timezone.utc).timestamp())
+          rows=[]
+          for day, strikes in [("2024-08-01",[66400]),("2025-01-31",[90000]),("2026-01-30",[])]:
+              start=epoch(day)-86400
+              end=start+86340
+              spot=get("history/candles",dict(symbol="BTCUSD",resolution="1m",start=start,end=end))
+              prices=spot.get("result")
+              if isinstance(prices,list) and prices:
+                  first=min(prices,key=lambda x:x["time"])
+                  atm=round(float(first["open"])/1000)*1000
+                  strikes=sorted(set(strikes+[atm-1000,atm,atm+1000]))
+              expiry=dt.date.fromisoformat(day).strftime("%d%m%y")
+              for strike in strikes:
+                  for kind in ("C","P"):
+                      symbol=f"{kind}-BTC-{strike}-{expiry}"
+                      for prefix in ("","MARK:"):
+                          s=prefix+symbol
+                          result=get("history/candles",dict(symbol=s,resolution="1m",start=start,end=end))
+                          candles=result.pop("result",None)
+                          valid=isinstance(candles,list) and len(candles)>0 and all(isinstance(c,dict) and all(k in c for k in ("time","open","high","low","close")) for c in candles)
+                          times=[int(c["time"]) for c in candles] if valid else []
+                          row=dict(expiry=day,symbol=s,valid=valid,count=len(times),unique=len(set(times)),first=min(times) if times else None,last=max(times) if times else None,outside_window=sum(not start<=t<=end for t in times),**result)
+                          rows.append(row)
+                          if valid:
+                              (output/(s.replace(":","_")+".json")).write_text(json.dumps(candles,separators=(",",":")))
+                          print(json.dumps(row),flush=True)
+                          time.sleep(.25)
+          report={"probe_only":True,"spot_sample_dates":["2024-08-01","2025-01-31","2026-01-30"],"requests":rows,"note":"Nonempty candles establish sample availability only, not full history or tradable coverage."}
+          (output/"report.json").write_text(json.dumps(report,indent=2))
+          for year in ("2024","2025","2026"):
+              for typ in ("traded","mark"):
+                  n=sum(r["valid"] and not r["outside_window"] and r["expiry"].startswith(year) and r["symbol"].startswith("MARK:")== (typ=="mark") for r in rows)
+                  print(f"{year} {typ}: {n} valid sampled series")
+          if not all(any(r["valid"] and not r["outside_window"] and r["expiry"].startswith(y) and not r["symbol"].startswith("MARK:") for r in rows) for y in ("2024","2025")):
+              raise SystemExit("Training years sample traded-price coverage not established")
+          PY
+      - name: Upload data probe
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: btc-options-data-probe
+          path: options-probe/
+          retention-days: 3
+          if-no-files-found: warn
