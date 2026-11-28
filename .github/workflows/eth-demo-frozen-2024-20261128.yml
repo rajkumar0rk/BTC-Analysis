@@ -1,0 +1,57 @@
+name: ETH 15M frozen candidate 2024 historical holdout and robustness
+on:
+  push:
+    branches: [research/eth-demo-15m-color-20261128]
+    paths: ['.github/workflows/eth-demo-frozen-2024-20261128.yml']
+permissions:
+  contents: read
+jobs:
+  validation:
+    strategy:
+      fail-fast: false
+      matrix:
+        year: [2024, 2025, 2026]
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      REPLAY_YEAR: ${{ matrix.year }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            data/delta_india/ETHUSD/1m
+            data/delta_india/ETHUSD/institutional/history/mark_1m
+            data/delta_india/2024_recovery_candidates/ETHUSD
+            research/eth_demo_color_20261128
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pandas numpy requests numba
+      - if: matrix.year == 2024
+        run: python research/eth_demo_color_20261128/frozen_segments.py
+      - if: matrix.year != 2024
+        run: python research/eth_demo_color_20261128/frozen_validate.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frozen-${{ matrix.year }}
+          path: frozen_output/
+  compare:
+    needs: validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: research/eth_demo_color_20261128
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: frozen-*
+          path: frozen-results
+      - run: python -m pip install pandas
+      - run: python research/eth_demo_color_20261128/frozen_report.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frozen-all-results
+          path: frozen-results/
