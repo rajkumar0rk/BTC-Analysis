@@ -52,3 +52,5 @@ jobs:
         with:
           name: eth-grid-all-results
           path: grid-results/
+
+# Retry after isolating the itertools parameter-product name from exchange metadata.

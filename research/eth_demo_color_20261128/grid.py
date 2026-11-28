@@ -1,7 +1,7 @@
 """Frozen ETH 15m entry, exit-only grid. Research; no trading."""
 import os
 from pathlib import Path
-from itertools import product
+from itertools import product as parameter_product
 from numba import njit
 import numpy as np
 import pandas as pd
@@ -128,14 +128,14 @@ def replay(mode,a,b,atrmult,cap):
     return (eq-100,wins,losses,flat,gp/gl if gl>0 else 999.,dd*100,fees,skips,price_skips,liqs,trail_exits,atr_exits,flip_exits,pre_exits,int(z!=0),mpnl,mcounts)
 # Frozen, coarse symmetric grid; no calendar/direction overrides.
 # Mode 0: percent trailing; mode 1: percent fixed lock; mode 2: ATR trailing; mode 3: no trail, flip/stop only.
-stops=[(m,c) for m,c in product([.75,1.,1.5,2.],[0.,.0035,.005,.0075,.01])]
-exits=[(0,a,b) for a,b in product([.001875,.0025,.00375,.005,.0075,.01],[.000625,.00125,.001875,.0025,.00375,.005]) if b<a]
-exits += [(1,a,b) for a,b in product([.0025,.00375,.005,.0075,.01],[.00118,.0015,.002,.003]) if b<a]
-exits += [(2,a,b) for a,b in product([.25,.5,.75,1.],[.125,.25,.5,.75]) if b<a]
+stops=[(m,c) for m,c in parameter_product([.75,1.,1.5,2.],[0.,.0035,.005,.0075,.01])]
+exits=[(0,a,b) for a,b in parameter_product([.001875,.0025,.00375,.005,.0075,.01],[.000625,.00125,.001875,.0025,.00375,.005]) if b<a]
+exits += [(1,a,b) for a,b in parameter_product([.0025,.00375,.005,.0075,.01],[.00118,.0015,.002,.003]) if b<a]
+exits += [(2,a,b) for a,b in parameter_product([.25,.5,.75,1.],[.125,.25,.5,.75]) if b<a]
 exits += [(3,0.,0.)]
 rows=[];monthly=[]
 out=Path("eth_demo_grid_output");out.mkdir(exist_ok=True)
-for mode,a,b,am,cap in [(0,.001875,.000625,2.,0.)]+[(m,a,b,am,cap) for (m,a,b),(am,cap) in product(exits,stops) if (m,a,b,am,cap)!=(0,.001875,.000625,2.,0.)]:
+for mode,a,b,am,cap in [(0,.001875,.000625,2.,0.)]+[(m,a,b,am,cap) for (m,a,b),(am,cap) in parameter_product(exits,stops) if (m,a,b,am,cap)!=(0,.001875,.000625,2.,0.)]:
     key=f"{mode}:{a:g}:{b:g}:{am:g}:{cap:g}"
     r=replay(mode,a,b,am,cap)
     net,w,l,flat,pf,dd,fees,skip,ps,liq,te,ae,fe,pe,op,mp,mc=r
