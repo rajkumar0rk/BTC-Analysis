@@ -1,0 +1,130 @@
+name: BTC options HAR RV forecast and coverage audit
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/btc-options-har-audit.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: btc-options-combined-har-rv
+          run-id: 46165972588
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Evaluate frozen forecasts against realized variance
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime as dt, json, math, pathlib, time, urllib.request, urllib.parse, statistics
+          from urllib.error import HTTPError
+          from collections import Counter
+          UTC=dt.timezone.utc
+          def stamp(d,h=0,m=0):
+              return int(dt.datetime.combine(d,dt.time(h,m),UTC).timestamp())
+          base="https://api.india.delta.exchange/v2/history/candles"
+          def candles(symbol,start,end,res="1m"):
+              q=urllib.parse.urlencode(dict(symbol=symbol,start=start,end=end,resolution=res))
+              for attempt in range(4):
+                  try:
+                      req=urllib.request.Request(base+"?"+q,headers={"Accept":"application/json","User-Agent":"btc-options-pilot/1.0"})
+                      with urllib.request.urlopen(req,timeout=20) as r: j=json.load(r)
+                      if j.get("success") is not True or not isinstance(j.get("result"),list): raise ValueError(str(j)[:250])
+                      data={}
+                      for x in j["result"]:
+                          t=int(x["time"])
+                          if t in data or not start<=t<=end: raise ValueError("duplicate/outside candle")
+                          o,c,h,l=[float(x[k]) for k in ("open","close","high","low")]
+                          if not all(math.isfinite(p) for p in (o,c,h,l)) or min(o,c,h,l)<0 or l>min(o,c) or h<max(o,c): raise ValueError("invalid OHLC")
+                          data[t]=(o,c,float(x.get("volume") or 0))
+                      return data
+                  except HTTPError as e:
+                      if e.code not in (429,500,502,503,504): raise
+                      if attempt==3: raise
+                  except (TimeoutError, OSError, ValueError):
+                      if attempt==3: raise
+                  time.sleep(2**attempt)
+          prior=pathlib.Path("prior")
+          out=pathlib.Path("har-audit");out.mkdir()
+          report=json.loads((prior/"summary.json").read_text())
+          audit=json.loads((prior/"data_audit.json").read_text())
+          trades=json.loads((prior/"trades.json").read_text())
+          monthly=json.loads((prior/"monthly.json").read_text())
+          assert len(report["variants"])==144 and len(audit)==730 and not report["missing_jobs"]
+          assert len({a["day"] for a in audit})==730
+          # Do not refit or change any forecast, gate, strike, fee, or execution parameter.
+          # Evaluate actual realized variance from the entry anchor through the official expiry,
+          # and separately a full 24-hour horizon matching the HAR training label.
+          first=dt.date(2024,1,1);last=dt.date(2025,12,31)
+          start=stamp(first,12,30)-300;end=stamp(last,12,30)-300
+          history={}
+          for t in range(start,end+1,1000*300):
+              history.update(candles("BTCUSD",t,min(end,t+999*300),"5m"))
+          models=("iv","rv7","har","blend")
+          def rv(start_close,end_close):
+              times=list(range(start_close,end_close+1,300))
+              if len(times)<2 or not all(t in history and history[t][1]>0 for t in times): return None
+              return sum(math.log(history[b][1]/history[a][1])**2 for a,b in zip(times,times[1:]))*365*86400/(end_close-start_close)
+          daily=[]
+          for a in audit:
+              d=dt.date.fromisoformat(a["day"]);expiry=dt.date.fromisoformat(a["expiry"])
+              assert expiry<dt.date(2026,1,1)
+              start_close=stamp(d,12,30)-300
+              realized_expiry=rv(start_close,stamp(expiry,12)-300)
+              realized_24h=rv(start_close,stamp(expiry,12,30)-300)
+              row=dict(day=a["day"],year=d.year,realized_expiry=realized_expiry,realized_24h=realized_24h,har_train_rows=a.get("har_train_rows"),missing_entry_underlying=a["missing_entry_underlying"],**{m:a.get(m) for m in models})
+              daily.append(row)
+          def valid(x): return x is not None and math.isfinite(x) and x>0
+          def metrics(rows,model,target):
+              if not rows:return dict(n=0)
+              # Forecast values are annualized vol; actual targets are annualized variance.
+              p=[r[model]**2 for r in rows];y=[r[target] for r in rows]
+              errors=[a-b for a,b in zip(p,y)]
+              return dict(n=len(rows),variance_mae=statistics.mean(map(abs,errors)),variance_rmse=math.sqrt(statistics.mean(e*e for e in errors)),qlike=statistics.mean(b/a-math.log(b/a)-1 for a,b in zip(p,y)),vol_mae=statistics.mean(abs(math.sqrt(a)-math.sqrt(b)) for a,b in zip(p,y)),vol_bias=statistics.mean(math.sqrt(a)-math.sqrt(b) for a,b in zip(p,y)))
+          results=[]
+          for period in ("all",2024,2025):
+              group=[r for r in daily if period=="all" or r["year"]==period]
+              for target in ("realized_expiry","realized_24h"):
+                  matched=[r for r in group if valid(r[target]) and all(valid(r[m]) for m in models)]
+                  for m in models:
+                      available=[r for r in group if valid(r[target]) and valid(r[m])]
+                      results.append(dict(period=period,target=target,model=m,scheduled=len(group),sample="matched",**metrics(matched,m,target)))
+                      results.append(dict(period=period,target=target,model=m,scheduled=len(group),sample="available",**metrics(available,m,target)))
+          gates=[]
+          for period in ("all",2024,2025):
+              group=[r for r in daily if (period=="all" or r["year"]==period) and valid(r["realized_expiry"]) and all(valid(r[m]) for m in models)]
+              for model in ("rv7","har","blend"):
+                  for side in ("sell","buy"):
+                      selected=[r for r in group if (r["iv"]>r[model] if side=="sell" else r["iv"]<r[model])]
+                      actual=[r for r in selected if (r["iv"]**2>r["realized_expiry"] if side=="sell" else r["iv"]**2<r["realized_expiry"])]
+                      gates.append(dict(period=period,model=model,side=side,eligible=len(group),signals=len(selected),correct=len(actual),precision=len(actual)/len(selected) if selected else None))
+          # Use frozen aggregate counters, not a new fill assumption.
+          reasons=("missing_underlying","missing_atm","invalid_iv","missing_forecast","filter_rejected","missing_strikes","invalid_indicative_credit","preentry_liquidity_rejected","no_fill","full_entry","partial_entry")
+          coverage=[]
+          for r in report["variants"]:
+              if not r["variant"].endswith("_0.0_standard"):continue
+              counts={k:r.get(k,0) for k in reasons}
+              assert sum(counts.values())==r["scheduled_dates"], (r["variant"],counts,r["scheduled_dates"])
+              rr=trades[r["variant"]]
+              full=[t for t in rr if t["full"]];partial=[t for t in rr if not t["full"]]
+              coverage.append(dict(variant=r["variant"],scheduled=r["scheduled_dates"],**counts,closed=r["closed"],full_net=sum(t["net"] for t in full),partial_net=sum(t["net"] for t in partial),missing_input_days=r["missing_input_days"]))
+          for name,data in (("forecast_daily",daily),("forecast_metrics",results),("gate_precision",gates),("coverage_funnel",coverage)):
+              (out/(name+".json")).write_text(json.dumps(data,indent=2))
+          print("DATA_COVERAGE",json.dumps(dict(scheduled=len(daily),actual_expiry=sum(valid(r["realized_expiry"]) for r in daily),actual_24h=sum(valid(r["realized_24h"]) for r in daily),**{m:sum(valid(r[m]) for r in daily) for m in models})))
+          for r in results:
+              if r["sample"]=="matched":print("FORECAST",json.dumps(r),flush=True)
+          for r in gates:print("GATE",json.dumps(r),flush=True)
+          for r in coverage:print("FUNNEL",json.dumps(r),flush=True)
+          (out/"limitations.json").write_text(json.dumps(["Frozen predictions from run 46165972588; no retuning or new trade PnL","5-minute perpetual closes proxy realized variance, not option settlement index or continuous quadratic variation","IV is ATM Black-76 proxy using perpetual as forward","QLIKE and RMSE compare annualized variance on identical matched dates; gate correctness is not trading profitability","Training and secondary research period only; 2026 not accessed","Missing forecast days excluded from matched comparisons; results may be selection biased"],indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: btc-options-har-forecast-audit
+          path: har-audit/
+          retention-days: 14
