@@ -13,15 +13,28 @@ closes=[cal.session_close(s) for s in sessions]
 opens=[cal.session_open(s)+pd.Timedelta(minutes=30) for s in sessions]
 for symbol in ("BTCUSD","ETHUSD"):
     frames=[]; coverage=[]
+    retained=None
+    if symbol=="BTCUSD":
+        archive=ROOT/symbol/"2024_verified_archive"
+        old=[]
+        for p in sorted((archive/"trade_1m").glob("2024-*.csv.gz")):
+            x=pd.read_csv(p)
+            x.index=pd.to_datetime(x.pop("time"),unit="s",utc=True)
+            old.append(x)
+        retained=pd.concat(old).sort_index()
+        if not retained.index.is_unique: raise ValueError("duplicate retained BTC timestamps")
     for y in (2024,2025):
         for m in range(1,13):
             key=f"{y}-{m:02d}"
             p=ROOT/"2024_recovery_candidates"/symbol/key/"trade_1m.csv.gz" if y==2024 else ROOT/symbol/"1m"/(key+".csv.gz")
             a=pd.Timestamp(key+"-01",tz="UTC"); b=a+pd.offsets.MonthBegin()
-            if not p.exists():
+            if p.exists():
+                d=pd.read_csv(p)
+                d.index=pd.to_datetime(d.pop("time"),unit="s",utc=True)
+            elif y==2024 and retained is not None:
+                d=retained.loc[(retained.index>=a)&(retained.index<b)].copy()
+            else:
                 coverage.append(dict(month=key,missing="file"));continue
-            d=pd.read_csv(p)
-            d.index=pd.to_datetime(d.pop("time"),unit="s",utc=True)
             expected=pd.date_range(a,b,freq="min",inclusive="left")
             valid=d.index.is_unique and d.index.sort_values().equals(expected) and np.isfinite(d[["open","high","low","close"]]).all().all() and (d.low>0).all()
             coverage.append(dict(month=key,rows=len(d),expected=len(expected),accepted=bool(valid)))
