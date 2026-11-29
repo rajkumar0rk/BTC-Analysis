@@ -1,0 +1,103 @@
+name: Upstox Gold Petal historical minute access probe
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/upstox-goldpetal-probe.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Check credential availability without exposing it
+        env:
+          UPSTOX_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
+        run: |
+          if [ -z "$UPSTOX_TOKEN" ]; then
+            echo "::error::Add repository Actions secret UPSTOX_ANALYTICS_TOKEN (read-only Upstox Analytics Token)."
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: goldpetal-daily-2024-2025
+          run-id: 46281361755
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Probe documented GET endpoints without publishing market data
+        env:
+          UPSTOX_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os,urllib.request,urllib.parse,urllib.error,json,gzip,csv,datetime as dt,re,math
+          token=os.environ["UPSTOX_TOKEN"]
+          base="https://api.upstox.com"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(path,params=None,auth=True):
+              url=base+path if auth else path
+              if params:url+="?"+urllib.parse.urlencode(params)
+              headers={"Accept":"application/json"}
+              if auth:headers["Authorization"]="Bearer "+token
+              req=urllib.request.Request(url,headers=headers)
+              try:
+                  with opener.open(req,timeout=30) as r:body=r.read()
+                  return 200,json.loads(gzip.decompress(body) if body[:2]==b"\x1f\x8b" else body)
+              except urllib.error.HTTPError as e:
+                  try:j=json.loads(e.read())
+                  except Exception:j={}
+                  # Only allow documented error-code shapes in public logs.
+                  codes=[v for x in j.get("errors",[]) if isinstance(x,dict) for v in [x.get("errorCode")] if isinstance(v,str) and re.fullmatch(r"UDAPI\d+",v)]
+                  return e.code,{"codes":codes}
+              except Exception:return 0,{"codes":["transport_or_decode_error"]}
+          status,master=get("https://assets.upstox.com/market-quote/instruments/exchange/MCX.json.gz",auth=False)
+          if status!=200 or not isinstance(master,list):
+              print("MASTER_UNAVAILABLE",status);raise SystemExit(1)
+          keys={r.get("underlying_key") for r in master if r.get("segment")=="MCX_FO" and r.get("instrument_type")=="FUT" and str(r.get("underlying_symbol","")).upper()=="GOLDPETAL"}
+          keys={k for k in keys if isinstance(k,str) and k.startswith("MCX_")}
+          print("MASTER_UNDERLYING_COUNT",len(keys))
+          if len(keys)!=1:raise SystemExit("No unambiguous documented underlying key")
+          key=next(iter(keys))
+          with open("prior/contract_bars.csv") as f:rows=list(csv.DictReader(f))
+          # One actual traded date per year, no 2026 requests.
+          successes=0
+          for year in (2025,2024):
+              candidates=[r for r in rows if r["day"].startswith(str(year)) and r["expiry"].startswith(str(year)) and (dt.date.fromisoformat(r["expiry"])-dt.date.fromisoformat(r["day"])).days>=15]
+              assert candidates
+              r=max(candidates,key=lambda r:(r["day"],r["expiry"]))
+              status,result=get("/v2/expired-instruments/future/contract",{"instrument_key":key,"expiry_date":r["expiry"]})
+              print("CONTRACT_PROBE",json.dumps(dict(year=year,status=status,codes=result.get("codes",[]))))
+              if status!=200 or result.get("status")!="success":continue
+              contracts=[c for c in result.get("data",[]) if c.get("segment")=="MCX_FO" and c.get("instrument_type")=="FUT" and str(c.get("underlying_symbol","")).upper()=="GOLDPETAL" and c.get("expiry")==r["expiry"]]
+              if len(contracts)!=1:
+                  print("CONTRACT_MATCH_COUNT",len(contracts));continue
+              expired=contracts[0].get("instrument_key")
+              if not isinstance(expired,str):continue
+              enc=urllib.parse.quote(expired,safe="")
+              path=f"/v2/expired-instruments/historical-candle/{enc}/1minute/{r['day']}/{r['day']}"
+              status,result=get(path)
+              print("CANDLE_PROBE",json.dumps(dict(year=year,status=status,codes=result.get("codes",[]))))
+              if status!=200 or result.get("status")!="success":continue
+              candles=result.get("data",{}).get("candles",[])
+              seen=set();valid=True
+              for c in candles:
+                  try:
+                      assert len(c)>=7
+                      t=dt.datetime.fromisoformat(c[0])
+                      assert t.tzinfo is not None
+                      t=t.astimezone(dt.timezone(dt.timedelta(hours=5,minutes=30)))
+                      assert t.date().isoformat()==r["day"] and t.second==0 and t.microsecond==0 and t not in seen
+                      o,h,l,cl,v,oi=map(float,c[1:7])
+                      assert all(math.isfinite(x) for x in (o,h,l,cl,v,oi)) and 0<l<=min(o,cl)<=max(o,cl)<=h and v>=0 and oi>=0
+                      seen.add(t)
+                  except Exception:valid=False;break
+              print("MINUTE_VALIDATION",json.dumps(dict(year=year,nonempty=bool(candles),valid=valid and bool(candles),rows=len(candles))))
+              if valid and candles:successes+=1
+          print("PROBE_RESULT",json.dumps(dict(years_with_valid_sample=successes,years_requested=2,raw_data_published=False)))
+          if successes!=2:raise SystemExit("Historical access not confirmed for both years")
+          PY
