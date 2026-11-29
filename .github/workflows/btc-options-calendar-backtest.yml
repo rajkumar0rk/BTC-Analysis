@@ -1,0 +1,254 @@
+name: BTC two-day calendar spread causal backtest 2024-2025
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/btc-options-calendar-backtest.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: btc-options-combined-calendar-feasibility
+          run-id: 46224419738
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Replay calendar entry and exit including partials
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime as dt,json,math,pathlib,time,urllib.request,urllib.parse,collections,statistics
+          from urllib.error import HTTPError
+          from concurrent.futures import ThreadPoolExecutor
+          UTC=dt.timezone.utc
+          def stamp(d,h=0,m=0):
+              return int(dt.datetime.combine(d,dt.time(h,m),UTC).timestamp())
+          base="https://api.india.delta.exchange/v2/history/candles"
+          def candles(symbol,start,end,res="1m"):
+              q=urllib.parse.urlencode(dict(symbol=symbol,start=start,end=end,resolution=res))
+              for attempt in range(4):
+                  try:
+                      req=urllib.request.Request(base+"?"+q,headers={"Accept":"application/json","User-Agent":"btc-options-pilot/1.0"})
+                      with urllib.request.urlopen(req,timeout=20) as r: j=json.load(r)
+                      if j.get("success") is not True or not isinstance(j.get("result"),list): raise ValueError(str(j)[:250])
+                      data={}
+                      for x in j["result"]:
+                          t=int(x["time"])
+                          if t in data or not start<=t<=end: raise ValueError("duplicate/outside candle")
+                          o,c,h,l=[float(x[k]) for k in ("open","close","high","low")]
+                          if not all(math.isfinite(p) for p in (o,c,h,l)) or min(o,c,h,l)<0 or l>min(o,c) or h<max(o,c): raise ValueError("invalid OHLC")
+                          data[t]=(o,c,float(x.get("volume") or 0))
+                      return data
+                  except HTTPError as e:
+                      if e.code not in (429,500,502,503,504): raise
+                      if attempt==3: raise
+                  except (TimeoutError, OSError, ValueError):
+                      if attempt==3: raise
+                  time.sleep(2**attempt)
+          # Expiry-only pilot; no future prices used for selection. One position per family at a time.
+          def public(path,params=None):
+              url="https://api.india.delta.exchange/v2/"+path
+              if params: url+="?"+urllib.parse.urlencode(params)
+              for i in range(3):
+                  try:
+                      req=urllib.request.Request(url,headers={"Accept":"application/json","User-Agent":"btc-options-settlement-research/1.0"})
+                      with urllib.request.urlopen(req,timeout=15) as r: j=json.load(r)
+                      if j.get("success") is not True: return None
+                      return j
+                  except HTTPError as e:
+                      if e.code in (400,404,422): return None
+                      if i==2: raise
+                  except OSError:
+                      if i==2: raise
+                  time.sleep(2**i)
+          def product(sym):
+              j=public("products/"+urllib.parse.quote(sym,safe=""))
+              if not j: return None
+              r=j.get("result")
+              return r if isinstance(r,dict) and r.get("symbol")==sym else None
+          def parse_ts(v):
+              if isinstance(v,(int,float)): return int(v)
+              try: return int(dt.datetime.fromisoformat(str(v).replace("Z","+00:00")).timestamp())
+              except (ValueError,TypeError): return None
+          def settlement(sym,settle):
+              p=product(sym)
+              if not p: return None,"product_unavailable"
+              try:
+                  value=float(p["settlement_price"])
+                  if not math.isfinite(value) or value<0 or parse_ts(p.get("settlement_time"))!=settle: return None,"invalid_settlement"
+                  if abs(float(p["contract_value"])-.001)>1e-12: return None,"unexpected_multiplier"
+                  return value,"official"
+              except (KeyError,TypeError,ValueError): return None,"missing_settlement"
+          def fee(s,p,slab):
+              rate,cap={"standard":(.0003,.10),"monsoon":(.00015,.05),"reduced":(.0001,.035)}[slab]
+              return min(s*rate,p*cap)*.001*1.18
+          # Hoang & Baur (2020), DOI 10.1002/fut.22144 motivates historical/IV forecast comparison.
+          # This is an adaptation, not a replication of their data or a published trading rule.
+          def N(x): return .5*(1+math.erf(x/math.sqrt(2)))
+          def implied(f,k,T,p):
+              if not (f>0 and k>0 and T>0 and abs(f-k)<p<f+k): return None
+              def value(v):
+                  a=v*math.sqrt(T)
+                  d1=math.log(f/k)/a+a/2; d2=d1-a
+                  return f*(2*N(d1)-1)-k*(2*N(d2)-1)
+              lo,hi=.0001,5.
+              if not value(lo)<=p<=value(hi): return None
+              for _ in range(50):
+                  mid=(lo+hi)/2
+                  if value(mid)<p: lo=mid
+                  else: hi=mid
+              return (lo+hi)/2
+          prior=pathlib.Path("prior")
+          rows=sorted([r for r in json.loads((prior/"rows.json").read_text()) if r["mode"]=="two_day"],key=lambda r:r["day"])
+          assert len(rows)==729 and len({r["day"] for r in rows})==729
+          assert all("2024-01-01"<=r["day"]<r["near"]<r["far"]<"2026-01-01" for r in rows)
+          assert sum(l["eligible"] for r in rows for l in r["legs"] if l["kind"]=="C")==220
+          assert sum(l["eligible"] for r in rows for l in r["legs"] if l["kind"]=="P")==183
+          cutoff=stamp(dt.date(2026,1,1))
+          def prices(s,start,end):
+              assert start<=end<cutoff
+              return candles(s,start,end)
+          def positive(book,t):return t in book and book[t][0]>0 and book[t][2]>0
+          def firstfill(book,start,end):
+              return next((t for t in range(start,end+1,60) if positive(book,t)),None)
+          def leg_event(sym,t,px,side,action,spot,reason):
+              return dict(symbol=sym,t=t,raw_price=px,side=side,action=action,spot=spot,reason=reason)
+          def settled(sym,t,side):
+              p,status=settlement(sym,t)
+              underlying=prices("BTCUSD",t-60,t-60).get(t-60)
+              if p is None or not underlying or underlying[1]<=0:
+                  return None,dict(symbol=sym,t=t,reason=status if p is None else "missing_settlement_underlying")
+              return leg_event(sym,t,p,side,"settle",underlying[1],"official_settlement"),None
+          def examine(r):
+              en=stamp(dt.date.fromisoformat(r["day"]),12,30)
+              near=stamp(dt.date.fromisoformat(r["near"]),12)
+              far=stamp(dt.date.fromisoformat(r["far"]),12)
+              ret=[]
+              for l in r["legs"]:
+                  if not l["eligible"]:continue
+                  ns,fs=l["near_symbol"],l["far_symbol"]
+                  nb=prices(ns,en-300,en+14*60)
+                  fb=prices(fs,en-300,en+30*60)
+                  sp=prices("BTCUSD",en,en+30*60)
+                  assert all(any(positive(b,t) for t in range(en-300,en,60)) for b in (nb,fb))
+                  ft=firstfill(fb,en,en+14*60)
+                  nt=firstfill(nb,ft+60,en+14*60) if ft is not None else None
+                  assert ft==l["long_fill_time"] and nt==l["short_fill_time"],(r["day"],l["kind"],ft,nt)
+                  rec=dict(day=r["day"],kind=l["kind"],entry_anchor=en,near_iv=r["near_iv"],far_iv=r["far_iv"],iv_gate=r.get("near_iv_gt_far"),events=[],errors=[],paired=nt is not None,status="no_fill",last_exit=None)
+                  if ft is None:ret.append(rec);continue
+                  def traded(sym,t,book,spots,side,action,reason):
+                      underlying=spots.get(t)
+                      if not underlying or underlying[0]<=0:
+                          rec["errors"].append(dict(symbol=sym,t=t,reason="missing_fill_underlying"))
+                          return
+                      rec["events"].append(leg_event(sym,t,book[t][0],side,action,underlying[0],reason))
+                  traded(fs,ft,fb,sp,1,"entry","long_first")
+                  if nt is not None:
+                      traded(ns,nt,nb,sp,-1,"entry","short_second")
+                      event,error=settled(ns,near,-1)
+                      if error:rec["errors"].append(error)
+                      else:rec["events"].append(event)
+                      # Commit to exit after near settles. Search exactly the
+                      # predeclared 15 minute window, then hold far to expiry.
+                      eb=prices(fs,near,near+14*60)
+                      et=firstfill(eb,near,near+14*60)
+                      assert et==l["far_exit_time"]
+                      if et is not None:
+                          traded(fs,et,eb,prices("BTCUSD",near,near+14*60),1,"exit","near_expiry_exit")
+                          rec["status"]="paired_near_exit"
+                      else:rec["status"]="paired_far_settlement"
+                  else:
+                      # Entry deadline expired; close residual long in a
+                      # fixed abort window. Never open the short afterward.
+                      et=firstfill(fb,en+15*60,en+30*60)
+                      if et is not None:
+                          traded(fs,et,fb,sp,1,"exit","partial_abort")
+                          rec["status"]="partial_abort"
+                      else:rec["status"]="partial_far_settlement"
+                  if et is None:
+                      event,error=settled(fs,far,1)
+                      if error:rec["errors"].append(error)
+                      else:rec["events"].append(event)
+                      et=far
+                  rec["last_exit"]=max(et,near if nt is not None else et)
+                  assert rec["last_exit"]<cutoff
+                  if rec["errors"]:rec["status"]="unresolved"
+                  else:
+                      assert len(rec["events"])==(4 if rec["paired"] else 2)
+                      for sym in {e["symbol"] for e in rec["events"]}:
+                          es=[e for e in rec["events"] if e["symbol"]==sym]
+                          assert len(es)==2 and es[0]["action"]=="entry" and es[1]["action"]!="entry" and es[1]["t"]>=es[0]["t"]
+                  ret.append(rec)
+              return ret
+          observed={}
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              for r,rr in zip(rows,pool.map(examine,rows)):
+                  for rec in rr:observed[(rec["day"],rec["kind"])]=rec
+                  if rr:print("AUDITED",r["day"],[(x["kind"],x["status"]) for x in rr],flush=True)
+          assert len(observed)==403
+          out=pathlib.Path("calendar-backtest-results");out.mkdir()
+          summary=[];ledger=[];monthly=[]
+          months=[f"{y}-{m:02d}" for y in (2024,2025) for m in range(1,13)]
+          for kind in ("C","P"):
+              for gate in ("unfiltered","near_iv_gt_far"):
+                  for slab in ("reduced","standard"):
+                      for slip in (0.,.01):
+                          counts=collections.Counter();pnl={m:0. for m in months};rr=[]
+                          busy=-1;halted=False;unresolved=[]
+                          for r in rows:
+                              counts["scheduled"]+=1
+                              en=stamp(dt.date.fromisoformat(r["day"]),12,30)
+                              if halted:counts["halted_after_unresolved"]+=1;continue
+                              if en<=busy:counts["overlap_skips"]+=1;continue
+                              if gate=="near_iv_gt_far":
+                                  if r["far_iv"] is None or r["near_iv"] is None:counts["missing_iv"]+=1;continue
+                                  if not r.get("near_iv_gt_far"):counts["filter_rejected"]+=1;continue
+                              rec=observed.get((r["day"],kind))
+                              if rec is None:counts["liquidity_or_input_skip"]+=1;continue
+                              counts["eligible_attempts"]+=1
+                              counts[rec["status"]]+=1
+                              if rec["status"]=="no_fill":continue
+                              if rec["errors"]:
+                                  unresolved.append(rec);halted=True;continue
+                              busy=rec["last_exit"]
+                              events=[]
+                              for e in rec["events"]:
+                                  # Long buy / short buyback pay more, sells get less.
+                                  # Official settlement is not slippage adjusted.
+                                  buy=(e["action"]=="entry" and e["side"]==1) or (e["action"]=="exit" and e["side"]==-1)
+                                  px=e["raw_price"]*(1 if e["action"]=="settle" else 1+slip if buy else 1-slip)
+                                  direction=-e["side"] if e["action"]=="entry" else e["side"]
+                                  cash=direction*px*.001
+                                  cost=fee(e["spot"],px,slab)
+                                  events.append(dict(**e,price=px,cash=cash,fee=cost))
+                              gross=sum(e["cash"] for e in events);fees=sum(e["fee"] for e in events);net=gross-fees
+                              debit=-sum(e["cash"]-e["fee"] for e in events if e["action"]=="entry")
+                              m=dt.datetime.fromtimestamp(busy,UTC).strftime("%Y-%m");assert m in pnl
+                              pnl[m]+=net
+                              row=dict(kind=kind,gate=gate,fee=slab,slippage=slip,day=r["day"],status=rec["status"],last_exit=busy,paired=rec["paired"],gross=gross,fees=fees,net=net,entry_net_debit=debit,events=events)
+                              rr.append(row);ledger.append(row)
+                          assert counts["scheduled"]==729
+                          eq=peak=100.;dd=0.
+                          for t in rr:
+                              eq+=t["net"];peak=max(peak,eq);dd=max(dd,(peak-eq)/peak*100)
+                          gp=sum(t["net"] for t in rr if t["net"]>0);gl=-sum(t["net"] for t in rr if t["net"]<0)
+                          row=dict(kind=kind,gate=gate,fee=slab,slippage=slip,closed=len(rr),paired=sum(t["paired"] for t in rr),partial=sum(not t["paired"] for t in rr),wins=sum(t["net"]>0 for t in rr),losses=sum(t["net"]<0 for t in rr),gross_usd=sum(t["gross"] for t in rr),fees_usd=sum(t["fees"] for t in rr),net_usd=sum(pnl.values()),pf=gp/gl if gl else None,positive_months=sum(v>1e-12 for v in pnl.values()),negative_months=sum(v< -1e-12 for v in pnl.values()),zero_months=sum(abs(v)<=1e-12 for v in pnl.values()),months_at_least_1usd=sum(v>=1 for v in pnl.values()),year2024_usd=sum(v for m,v in pnl.items() if m.startswith("2024")),year2025_usd=sum(v for m,v in pnl.items() if m.startswith("2025")),closed_trade_dd_pct=dd,paired_net=sum(t["net"] for t in rr if t["paired"]),partial_net=sum(t["net"] for t in rr if not t["paired"]),far_settlement_net=sum(t["net"] for t in rr if t["status"].endswith("far_settlement")),max_near_settlement_cash_outflow=max((-e["cash"]+e["fee"] for t in rr for e in t["events"] if e["action"]=="settle" and e["side"]==-1),default=0),unresolved=len(unresolved),accounting_complete=not unresolved,counts=dict(counts))
+                          summary.append(row);print("CALENDAR_RESULT",json.dumps(row),flush=True)
+                          monthly.extend(dict(kind=kind,gate=gate,fee=slab,slippage=slip,month=m,net_usd=v) for m,v in pnl.items())
+          assert len(summary)==16
+          for name,data in (("summary",summary),("monthly",monthly),("ledger",ledger),("observed",list(observed.values()))):
+              (out/(name+".json")).write_text(json.dumps(data,indent=2))
+          (out/"limitations.json").write_text(json.dumps(["Only 2024-2025 settled positions; no 2026 data or parameter tuning. Frozen pre-entry ATM/activity/IV fields from feasibility artifact; future fill fields used only to verify replay, not eligibility.","One position at a time per independent variant; if far held to expiry skip overlapping new entry. Long first then short at least one minute later. Partial abort 15-30 minutes; paired far exit 15 minutes after near expiry; residual far settles officially. No attempt to select only successful cycles. Unresolved accounting halts variant and invalidates its result.","0.001 BTC each leg and $100 reference for return and closed-trade drawdown only. Standard and reduced constant fee scenarios + GST, not historical eligibility verified. Settlement fee notional approximated by prior perpetual close. Positive-volume candle open execution proxy, not executable bid/ask; no atomicity, size or queue verification.","Calendar spread can require short margin and cash for near settlement before far liquidation. No margin/liquidation or intraday mark-to-market drawdown simulation, so not proof of a feasible $100 live account.","IV is same-strike straddle Black-76 proxy using perpetual as forward. Near IV > far IV is a relative pricing hypothesis not riskless arbitrage. Previously researched period, no independent validation."],indent=2))
+          if any(not r["accounting_complete"] for r in summary):raise SystemExit("Unresolved accounting; see artifact")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: btc-options-two-day-calendar-backtest
+          path: calendar-backtest-results/
+          retention-days: 14
