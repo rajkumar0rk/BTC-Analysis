@@ -15,6 +15,14 @@ jobs:
           python-version: '3.11'
       - run: pip install pandas numpy exchange-calendars
       - run: python scripts/research_max10_overnight.py
+      - name: Publish annual results
+        run: |
+          for f in analysis/max10_overnight/*_summary.csv; do
+            echo "### $(basename "$f")" >> "$GITHUB_STEP_SUMMARY"
+            echo '~~~csv' >> "$GITHUB_STEP_SUMMARY"
+            cat "$f" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: max10-overnight-results
