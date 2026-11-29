@@ -1,0 +1,15 @@
+{
+  "period": "2025 UTC",
+  "matched_minutes": 525600,
+  "qty_each_btc": 0.005,
+  "max_abs_synthetic_spread": 1811.1000000000058,
+  "configuration_count": 688,
+  "limitations": [
+    "synthetic simultaneous path vertices, not real executable quotes",
+    "maker fills and scalper eligibility assumed",
+    "fee schedule assumptions not historical verification",
+    "funding, liquidation, USD/USDT conversion and INR collateral excluded",
+    "closed-trade drawdown only",
+    "2025 research grid not out of sample"
+  ]
+}
