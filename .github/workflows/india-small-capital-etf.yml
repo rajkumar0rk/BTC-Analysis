@@ -1,0 +1,152 @@
+name: India small-capital ETF strategy research 2024-2025
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/india-small-capital-etf.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  etf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - run: pip install pandas numpy pyarrow huggingface_hub
+      - name: Audit raw ETF prices and replay independent cash accounts
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pandas as pd,numpy as np,math,json,pathlib,collections
+          from huggingface_hub import HfApi,hf_hub_download
+          repo="tejhq/indian-markets";revision=HfApi().dataset_info(repo).sha
+          symbols=["GOLDBEES","SILVERBEES","NIFTYBEES"]
+          def load(path):
+              return pd.read_parquet(hf_hub_download(repo,path,repo_type="dataset",revision=revision))
+          data=[];acts=[];calendar=set()
+          for year in (2024,2025):
+              d=load(f"nse/year={year}/nse_{year}.parquet")
+              d["date"]=pd.to_datetime(d.date)
+              assert (d.date.dt.year==year).all()
+              calendar.update(d.date.unique().tolist())
+              data.append(d[d.symbol.isin(symbols)].copy())
+              a=load(f"actions/nse_{year}.parquet")
+              a=a[a.symbol.isin(symbols)].copy()
+              acts.extend(a.astype(str).to_dict("records"))
+          data=pd.concat(data,ignore_index=True)
+          print("ETF_DATA",json.dumps(dict(revision=revision,rows=len(data),actions=acts,series=data.groupby("symbol").series.unique().map(list).to_dict())),flush=True)
+          # Never silently ignore a corporate action or combine series.
+          # An affected symbol is explicitly blocked pending action treatment.
+          blocked={a["symbol"] for a in acts}
+          policies=("buy_hold","sma20_50","roc20","rsi2_reversion","donchian20_10")
+          budgets=(1000,2000,5000,10000)
+          slips=(0.,.0005,.001)
+          # Conservative flat order/DP assumptions for historical research,
+          # not verified account-specific contract notes.
+          def fees(v,buy,symbol):
+              brokerage=20.;dp=0. if buy else 20.
+              exchange=v*.0000325;sebi=v*.000001;ipft=v*.000001
+              stt=v*.00001 if not buy and symbol=="NIFTYBEES" else 0.
+              stamp=v*.00015 if buy else 0.
+              return 1.18*(brokerage+dp+exchange+sebi+ipft)+stt+stamp
+          months=[f"{y}-{m:02d}" for y in (2024,2025) for m in range(1,13)]
+          summary=[];trades=[];monthly=[];coverage=[]
+          for symbol in symbols:
+              d=data[data.symbol==symbol].copy().sort_values("date").reset_index(drop=True)
+              if symbol in blocked:
+                  print("ETF_BLOCKED",symbol,"corporate_action",flush=True);continue
+              assert len(d)>450 and not d.date.duplicated().any() and d["isin"].nunique()==1,(symbol,len(d))
+              assert set(d.series)<={"EQ","BE","BZ"}
+              assert (d[["open","high","low","close","volume"]]>0).all().all()
+              assert (d.high>=d[["open","close"]].max(axis=1)).all() and (d.low<=d[["open","close"]].min(axis=1)).all()
+              # Missing sessions are reported against the actual NSE EQ archive
+              # dates; no synthetic bars. Stop if a listed target has a gap.
+              missing=sorted(set(pd.Timestamp(x) for x in calendar)-set(d.date))
+              diag=dict(symbol=symbol,sessions=len(d),first=str(d.date.iloc[0].date()),last=str(d.date.iloc[-1].date()),missing_sessions=[str(x.date()) for x in missing],min_price=float(d.low.min()),max_price=float(d.high.max()))
+              coverage.append(diag);print("ETF_COVERAGE",json.dumps(diag),flush=True)
+              if missing:
+                  print("ETF_BLOCKED",symbol,"missing_sessions",flush=True);continue
+              close=d.close.astype(float)
+              sma20=close.rolling(20).mean();sma50=close.rolling(50).mean()
+              roc=close/close.shift(20)-1
+              # Wilder RSI(2), seeded from first two close differences.
+              changes=close.diff().to_numpy()
+              gain=loss=None;rsi=np.full(len(d),np.nan)
+              for i in range(2,len(d)):
+                  if gain is None:
+                      gain=np.maximum(changes[1:i+1],0).mean()
+                      loss=np.maximum(-changes[1:i+1],0).mean()
+                  else:
+                      gain=(gain+max(changes[i],0))/2
+                      loss=(loss+max(-changes[i],0))/2
+                  rsi[i]=100*gain/(gain+loss) if gain+loss>0 else 50
+              hi=d.high.shift(1).rolling(20).max();lo=d.low.shift(1).rolling(10).min()
+              for policy in policies:
+                  for budget in budgets:
+                      for slip in slips:
+                          cash=float(budget);qty=0;entry=None;rr=[];marks=[];pending=None;skips=0
+                          # Decisions after a completed daily close; execute at
+                          # next actual session open. No shorting or leverage.
+                          for i,r in enumerate(d.itertuples()):
+                              date=str(r.date.date())
+                              final=i==len(d)-1
+                              if qty and (pending=="sell" or final):
+                                  px=float(r.open)*(1-slip);value=qty*px;cost=fees(value,False,symbol)
+                                  proceeds=value-cost
+                                  net=proceeds-entry["debit"];cash+=proceeds
+                                  assert cash>=-1e-7
+                                  row=dict(symbol=symbol,policy=policy,budget=budget,slippage=slip,entry_date=entry["date"],exit_date=date,qty=qty,buy_price=entry["price"],sell_price=px,gross=value-entry["value"],fees=entry["fee"]+cost,net=net,reason="end_of_test" if final else "signal",cash_after=cash)
+                                  rr.append(row);qty=0;entry=None
+                              elif not qty and pending=="buy" and not final:
+                                  px=float(r.open)*(1+slip)
+                                  # Keep the same original per-trade allocation
+                                  # cap; no size scaling above initial budget.
+                                  cap=min(cash,float(budget))-25.
+                                  q=max(0,math.floor(cap/px))
+                                  while q and q*px+fees(q*px,True,symbol)>cap:q-=1
+                                  if q:
+                                      value=q*px;cost=fees(value,True,symbol)
+                                      cash-=value+cost;qty=q
+                                      assert cash>=25.-1e-7
+                                      entry=dict(date=date,price=px,value=value,fee=cost,debit=value+cost)
+                                  else:skips+=1
+                              pending=None
+                              if not final:
+                                  if policy=="buy_hold":
+                                      if i==0:pending="buy"
+                                  elif policy=="sma20_50" and np.isfinite(sma50.iloc[i]):
+                                      pending="sell" if qty and sma20.iloc[i]<=sma50.iloc[i] else "buy" if not qty and sma20.iloc[i]>sma50.iloc[i] else None
+                                  elif policy=="roc20" and np.isfinite(roc.iloc[i]):
+                                      pending="sell" if qty and roc.iloc[i]<=0 else "buy" if not qty and roc.iloc[i]>0 else None
+                                  elif policy=="rsi2_reversion" and np.isfinite(rsi[i]):
+                                      pending="sell" if qty and rsi[i]>=50 else "buy" if not qty and rsi[i]<10 else None
+                                  elif policy=="donchian20_10" and np.isfinite(hi.iloc[i]) and np.isfinite(lo.iloc[i]):
+                                      pending="sell" if qty and r.close<lo.iloc[i] else "buy" if not qty and r.close>hi.iloc[i] else None
+                              eq=cash+qty*float(r.close)
+                              marks.append(dict(date=date,equity=eq,qty=qty,cash=cash))
+                          assert not qty and abs(cash-budget-sum(r["net"] for r in rr))<1e-5
+                          prev=float(budget);mp={m:0. for m in months};real={m:0. for m in months}
+                          month_end={r["date"][:7]:r["equity"] for r in marks}
+                          for m in months:
+                              end=month_end.get(m,prev);mp[m]=end-prev;prev=end
+                          for r in rr:real[r["exit_date"][:7]]+=r["net"]
+                          peak=float(budget);dd=0.
+                          for r in marks:
+                              eq=r["equity"];peak=max(peak,eq);dd=max(dd,(peak-eq)/peak*100)
+                          gp=sum(r["net"] for r in rr if r["net"]>0);gl=-sum(r["net"] for r in rr if r["net"]<0)
+                          row=dict(symbol=symbol,policy=policy,budget=budget,slippage=slip,ending_cash=cash,net_inr=cash-budget,return_pct=(cash/budget-1)*100,pf=gp/gl if gl else None,positions=len(rr),wins=sum(r["net"]>0 for r in rr),losses=sum(r["net"]<0 for r in rr),fees_inr=sum(r["fees"] for r in rr),positive_months=sum(v>1e-8 for v in mp.values()),negative_months=sum(v< -1e-8 for v in mp.values()),zero_months=sum(abs(v)<=1e-8 for v in mp.values()),realized_positive_months=sum(v>1e-8 for v in real.values()),year2024_inr=sum(v for m,v in mp.items() if m.startswith("2024")),year2025_inr=sum(v for m,v in mp.items() if m.startswith("2025")),daily_equity_dd_pct=dd,unaffordable_entries=skips)
+                          summary.append(row);trades.extend(rr)
+                          monthly.extend(dict(symbol=symbol,policy=policy,budget=budget,slippage=slip,month=m,marked_net=mp[m],realized_net=real[m]) for m in months)
+                          print("ETF_RESULT",json.dumps(row),flush=True)
+          out=pathlib.Path("etf-results");out.mkdir()
+          for name,obj in (("summary",summary),("monthly",monthly),("trades",trades),("coverage",coverage),("actions",acts)):
+              (out/(name+".json")).write_text(json.dumps(obj,indent=2))
+          (out/"limitations.json").write_text(json.dumps(["Daily actual NSE bhavcopy OHLCV from third-party mirror, pinned revision. 2024-2025 only, no pre-2024 warmup. Block corporate-action symbols or missing-session symbols rather than silently adjust. No 1m or intraday stop model.","Long-only integer ETF units, no MTF/leverage/shorting, no top-ups, capped initial per-trade allocation with 25 INR reserve, next-open fills, final liquidation at final session open. No bid/ask or depth verification. Cash assumes sale proceeds reusable at next signal.","Conservative scenario: 20 INR brokerage each order, 20 INR DP per sell, GST 18%, estimated exchange/SEBI/IPFT/stamp and applicable ETF STT, 0/5/10 bps adverse slippage. Historical account-specific rates, DP fees, tax rounding and income/capital gains taxes not verified.","Prespecified textbook rules and buy-hold benchmark; no parameter grid or selection by month. Monthly equity marks include unrealized PnL; realized monthly PnL reported separately. Daily close drawdown not intraday. Historical results not independent validation. Gold Petal excluded pending actual contract OHLC and historical margin data."],indent=2))
+          print("ETF_COMPLETE",json.dumps(dict(configurations=len(summary),expected=180,blocked_actions=sorted(blocked))),flush=True)
+          if len(summary)!=180:raise SystemExit("Incomplete instrument coverage; inspect artifacts")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: india-small-capital-etf-2024-2025
+          path: etf-results/
+          retention-days: 14
