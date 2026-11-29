@@ -1,0 +1,469 @@
+name: BTC options relative IV slope matched spread research 2024-2025
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/btc-options-relative-skew.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  monthly:
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        month: ["2024-01", "2024-02", "2024-03", "2024-04", "2024-05", "2024-06", "2024-07", "2024-08", "2024-09", "2024-10", "2024-11", "2024-12", "2025-01", "2025-02", "2025-03", "2025-04", "2025-05", "2025-06", "2025-07", "2025-08", "2025-09", "2025-10", "2025-11", "2025-12"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    env:
+      RESEARCH_MONTH: ${{ matrix.month }}
+    steps:
+      - name: Run frozen monthly options configurations
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime as dt, json, csv, math, statistics, pathlib, time, urllib.request, urllib.parse, os, calendar
+          from urllib.error import HTTPError
+          from collections import Counter
+          from concurrent.futures import ThreadPoolExecutor
+          month=os.environ["RESEARCH_MONTH"]; year,mon=map(int,month.split("-")); root=pathlib.Path("options-settlement"); root.mkdir(exist_ok=True)
+          UTC=dt.timezone.utc
+          def stamp(d,h=0,m=0):
+              return int(dt.datetime.combine(d,dt.time(h,m),UTC).timestamp())
+          base="https://api.india.delta.exchange/v2/history/candles"
+          def candles(symbol,start,end,res="1m"):
+              q=urllib.parse.urlencode(dict(symbol=symbol,start=start,end=end,resolution=res))
+              for attempt in range(4):
+                  try:
+                      req=urllib.request.Request(base+"?"+q,headers={"Accept":"application/json","User-Agent":"btc-options-pilot/1.0"})
+                      with urllib.request.urlopen(req,timeout=20) as r: j=json.load(r)
+                      if j.get("success") is not True or not isinstance(j.get("result"),list): raise ValueError(str(j)[:250])
+                      data={}
+                      for x in j["result"]:
+                          t=int(x["time"])
+                          if t in data or not start<=t<=end: raise ValueError("duplicate/outside candle")
+                          o,c,h,l=[float(x[k]) for k in ("open","close","high","low")]
+                          if not all(math.isfinite(p) for p in (o,c,h,l)) or min(o,c,h,l)<0 or l>min(o,c) or h<max(o,c): raise ValueError("invalid OHLC")
+                          data[t]=(o,c,float(x.get("volume") or 0))
+                      return data
+                  except HTTPError as e:
+                      if e.code not in (429,500,502,503,504): raise
+                      if attempt==3: raise
+                  except (TimeoutError, OSError, ValueError):
+                      if attempt==3: raise
+                  time.sleep(2**attempt)
+          # Expiry-only pilot; no future prices used for selection. One position per family at a time.
+          def public(path,params=None):
+              url="https://api.india.delta.exchange/v2/"+path
+              if params: url+="?"+urllib.parse.urlencode(params)
+              for i in range(3):
+                  try:
+                      req=urllib.request.Request(url,headers={"Accept":"application/json","User-Agent":"btc-options-settlement-research/1.0"})
+                      with urllib.request.urlopen(req,timeout=15) as r: j=json.load(r)
+                      if j.get("success") is not True: return None
+                      return j
+                  except HTTPError as e:
+                      if e.code in (400,404,422): return None
+                      if i==2: raise
+                  except OSError:
+                      if i==2: raise
+                  time.sleep(2**i)
+          def product(sym):
+              j=public("products/"+urllib.parse.quote(sym,safe=""))
+              if not j: return None
+              r=j.get("result")
+              return r if isinstance(r,dict) and r.get("symbol")==sym else None
+          def parse_ts(v):
+              if isinstance(v,(int,float)): return int(v)
+              try: return int(dt.datetime.fromisoformat(str(v).replace("Z","+00:00")).timestamp())
+              except (ValueError,TypeError): return None
+          def settlement(sym,settle):
+              p=product(sym)
+              if not p: return None,"product_unavailable"
+              try:
+                  value=float(p["settlement_price"])
+                  if not math.isfinite(value) or value<0 or parse_ts(p.get("settlement_time"))!=settle: return None,"invalid_settlement"
+                  if abs(float(p["contract_value"])-.001)>1e-12: return None,"unexpected_multiplier"
+                  return value,"official"
+              except (KeyError,TypeError,ValueError): return None,"missing_settlement"
+          def fee(s,p,slab):
+              rate,cap={"standard":(.0003,.10),"monsoon":(.00015,.05),"reduced":(.0001,.035)}[slab]
+              return min(s*rate,p*cap)*.001*1.18
+          # Hoang & Baur (2020), DOI 10.1002/fut.22144 motivates historical/IV forecast comparison.
+          # This is an adaptation, not a replication of their data or a published trading rule.
+          def N(x): return .5*(1+math.erf(x/math.sqrt(2)))
+          def implied(f,k,T,p):
+              if not (f>0 and k>0 and T>0 and abs(f-k)<p<f+k): return None
+              def value(v):
+                  a=v*math.sqrt(T)
+                  d1=math.log(f/k)/a+a/2; d2=d1-a
+                  return f*(2*N(d1)-1)-k*(2*N(d2)-1)
+              lo,hi=.0001,5.
+              if not value(lo)<=p<=value(hi): return None
+              for _ in range(50):
+                  mid=(lo+hi)/2
+                  if value(mid)<p: lo=mid
+                  else: hi=mid
+              return (lo+hi)/2
+          # Daily realized variance from complete 5-minute closes, anchored at 12:30 UTC.
+          # Each sample uses 288 returns and 289 consecutive closes.
+          first=dt.date(year,mon,1)
+          last=first+dt.timedelta(days=calendar.monthrange(year,mon)[1]-1)
+          start=stamp(first-dt.timedelta(days=143),12,30)-300
+          end=stamp(last,12,30)-300
+          history={}
+          for t in range(start,end+1,1000*300):
+              history.update(candles("BTCUSD",t,min(end,t+999*300),"5m"))
+          daily={}
+          for d in range(-142,(last-first).days+1):
+              day=first+dt.timedelta(days=d); endday=stamp(day,12,30)-300
+              times=list(range(endday-86400,endday+1,300))
+              if all(t in history and history[t][1]>0 for t in times):
+                  daily[day]=sum(math.log(history[b][1]/history[a][1])**2 for a,b in zip(times,times[1:]))
+          def feature(day):
+              days=[daily.get(day-dt.timedelta(days=i)) for i in range(22)]
+              if any(x is None for x in days): return None
+              # Scale variance for numerical stability, not a tuned coefficient.
+              return [1.,days[0]*10000,sum(days[:7])/7*10000,sum(days)/22*10000]
+          def ols(rows):
+              a=[[sum(x[i]*x[j] for x,y in rows) for j in range(4)]+[sum(x[i]*y for x,y in rows)] for i in range(4)]
+              for i in range(4):
+                  k=max(range(i,4),key=lambda k:abs(a[k][i]))
+                  a[i],a[k]=a[k],a[i]
+                  v=a[i][i]
+                  if abs(v)<1e-12: return None
+                  a[i]=[x/v for x in a[i]]
+                  for j in range(4):
+                      if j!=i:
+                          v=a[j][i]
+                          a[j]=[x-v*y for x,y in zip(a[j],a[i])]
+              return [x[-1] for x in a]
+          def forecasts(day,horizon):
+              # Daily is identical to prior run. Weekly predicts average daily RV over the
+              # next four days (Monday 18 IST to Friday expiry, 30 minutes shorter).
+              # All training labels must end no later than the signal timestamp.
+              x=feature(day); rows=[]; missing_features=0; missing_labels=0
+              for i in range(120,horizon-1,-1):
+                  d=day-dt.timedelta(days=i); z=feature(d)
+                  yy=[daily.get(d+dt.timedelta(days=j)) for j in range(1,horizon+1)]
+                  if z is None: missing_features+=1
+                  if any(y is None for y in yy): missing_labels+=1
+                  if z is not None and all(y is not None for y in yy):
+                      rows.append((z,sum(yy)/horizon*10000))
+              beta=ols(rows) if len(rows)>=60 else None
+              rv7=[daily.get(day-dt.timedelta(days=i)) for i in range(7)]
+              naive=math.sqrt(sum(rv7)/7*365) if all(v is not None for v in rv7) else None
+              value=sum(b*v for b,v in zip(beta,x))/10000 if beta is not None and x is not None else None
+              har=math.sqrt(value*365) if value is not None and value>0 and math.isfinite(value) else None
+              diagnostic=dict(current_feature_complete=x is not None,training_rows=len(rows),missing_training_features=missing_features,missing_training_labels=missing_labels,fit_available=beta is not None,positive_prediction=value is not None and math.isfinite(value) and value>0)
+              return naive,har,len(rows),diagnostic
+          # Invert each option separately using Black-76, the same forward proxy and maturity.
+          def single_iv(kind,f,k,T,p):
+              if not (f>0 and k>0 and T>0 and max(0.,f-k if kind=="C" else k-f)<p<(f if kind=="C" else k)):return None
+              def val(v):
+                  a=v*math.sqrt(T);d1=math.log(f/k)/a+a/2;d2=d1-a
+                  return f*N(d1)-k*N(d2) if kind=="C" else k*N(-d2)-f*N(-d1)
+              lo,hi=.0001,5.
+              if not val(lo)<=p<=val(hi):return None
+              for _ in range(50):
+                  mid=(lo+hi)/2
+                  if val(mid)<p:lo=mid
+                  else:hi=mid
+              return (lo+hi)/2
+          # Match the two verticals at the same entry and expiry. The original ATM
+          # straddle distance and liquid wing policy are unchanged. Rank local IV
+          # slope (short IV minus wing IV) per unit log strike spacing.
+          # This is a research adaptation, not replication or proven mispricing.
+          variants=[("daily","matched","liquid_wing",mode,slip,slab) for mode in ("fixed_put","fixed_call","higher_slope","lower_slope") for slip in (0.,.01) for slab in ("standard","reduced")]
+          labels={v:"_".join(map(str,v)) for v in variants}
+          counts={v:Counter() for v in variants}; records=[]; issues=[]; coverage=[]; audit=[]
+          for freq in ("daily",):
+              for i in range(calendar.monthrange(year,mon)[1]):
+                  day=dt.date(year,mon,1)+dt.timedelta(days=i)
+                  # Daily runs every day; weekly runs Monday to Friday without overlap.
+                  if freq=="weekly" and day.weekday()!=0: continue
+                  expiry=day+dt.timedelta(days=1 if freq=="daily" else 4)
+                  # Keep validation period untouched, including expiry data.
+                  if expiry>=dt.date(2026,1,1): continue
+                  en=stamp(day,12,30); settle=stamp(expiry,12)
+                  # January pilot entries can settle in February; assign results to expiry in ledger.
+                  vv=[v for v in variants if v[0]==freq]
+                  for v in vv: counts[v]["scheduled_dates"]+=1
+                  spot=candles("BTCUSD",en-60,en+1800)
+                  settle_spot=candles("BTCUSD",settle-60,settle-60)
+                  day_audit=dict(freq=freq,day=str(day),expiry=str(expiry),missing_hours=0,recovered_hours=0,missing_entry_underlying=en-60 not in spot,missing_settlement_underlying=settle-60 not in settle_spot,strike_search=[],liquidity=[])
+                  audit.append(day_audit)
+                  if en-60 not in spot or spot[en-60][1]<=0:
+                      for v in vv: counts[v]["missing_underlying"]+=1
+                      continue
+                  # Direct ATM straddle premium determines scale. No IV estimate or RV lookback required.
+                  f=spot[en-60][1]; T=(settle-en)/(365*86400); suffix=expiry.strftime("%d%m%y")
+                  def symbol(kind,k): return f"{kind}-BTC-{k}-{suffix}"
+                  pre={}; traded={}; finals={}
+                  def probe(symbols):
+                      todo=sorted(set(symbols)-set(pre))
+                      with ThreadPoolExecutor(max_workers=4) as pool:
+                          for sym,data in zip(todo,pool.map(lambda sym:candles("MARK:"+sym,en-300,en-60),todo)):
+                              pre[sym]=data
+                  pretrades={}
+                  def select(target,kinds,direction=0,liquid=False):
+                      # Preserve old selection whenever it returns a valid strike.
+                      # Only on failure search the interleaved 50-point grid within the same +/-1500 target bound.
+                      old=range(max(100,math.floor((target-1500)/100)*100),math.ceil((target+1500)/100)*100+1,100)
+                      extra=range(max(50,math.ceil((target-1500)/50)*50),math.floor((target+1500)/50)*50+1,50)
+                      extra=[k for k in extra if k%100]
+                      info=dict(target=target,kinds=list(kinds),direction=direction,liquid_required=liquid,selected=None,source="missing",illiquid_candidates=0)
+                      day_audit["strike_search"].append(info)
+                      for grid,source in ((old,"original_grid"),(extra,"fallback_50_grid")):
+                          candidates=sorted((k for k in grid if not direction or (k-target)*direction>=0),key=lambda k:(abs(k-target),k))
+                          for i in range(0,len(candidates),4):
+                              batch=candidates[i:i+4]
+                              probe([symbol(kind,k) for k in batch for kind in kinds])
+                              for k in batch:
+                                  if all(en-60 in pre[symbol(kind,k)] and pre[symbol(kind,k)][en-60][1]>0 for kind in kinds):
+                                      if liquid:
+                                          # Only completed five-minute pre-entry trade observations.
+                                          # The future fill window is not fetched or consulted here.
+                                          for kind in kinds:
+                                              sym=symbol(kind,k)
+                                              if sym not in pretrades: pretrades[sym]=candles(sym,en-300,en-60)
+                                          if not all(any(en-300<=t<en and p[0]>0 and p[2]>0 for t,p in pretrades[symbol(kind,k)].items()) for kind in kinds):
+                                              info["illiquid_candidates"]+=1
+                                              continue
+                                      info.update(selected=k,source=source)
+                                      return k
+                      return None
+                  atm=select(f,("C","P"))
+                  if atm is None:
+                      for v in vv: counts[v]["missing_atm"]+=1
+                      continue
+                  em=sum(pre[symbol(k,atm)][en-60][1] for k in ("C","P"))
+                  if not math.isfinite(em) or em<=0:
+                      for v in vv: counts[v]["invalid_iv"]+=1
+                      continue
+                  iv=implied(f,atm,T,em)
+                  rv7,har,ntrain,forecast_diagnostic=forecasts(day,1 if freq=="daily" else 4)
+                  # 50/50 variance blend, fixed prior to testing. Its gate has same sign as HAR,
+                  # so distinguish it only by strike placement rather than claim an independent gate.
+                  blend=math.sqrt((iv*iv+har*har)/2) if iv is not None and har is not None else None
+                  scales={"atm":em}
+                  day_audit.update(iv=iv,rv7=rv7,har=har,blend=blend,har_train_rows=ntrain,forecast_diagnostic=forecast_diagnostic)
+                  pairs={}
+                  for scale,move in scales.items():
+                      for kind,direction in (("P",-1),("C",1)):
+                          short=select(f+direction*move,(kind,),direction)
+                          if short is None: continue
+                          # Both short distance and protective wing scale with current ATM straddle premium.
+                          # Keep the short strike fixed. Select nearest outward protective strike
+                          # meeting identical pre-entry volume requirements, in same search bounds.
+                          # Do not reduce hedge distance or select based on future results.
+                          liquid_long=select(short+direction*move,(kind,),direction,liquid=True)
+                          if liquid_long is not None: pairs[scale,kind,"liquid_wing"]=[(symbol(kind,liquid_long),1),(symbol(kind,short),-1)]
+                  syms=sorted({s for legs in pairs.values() for s,_ in legs})
+                  with ThreadPoolExecutor(max_workers=3) as pool:
+                      for s,data in zip(syms,pool.map(lambda s:candles(s,en-300,en+1800),syms)): traded[s]=data
+                  # Only actual positive-volume candles can be entry/abort execution proxies.
+                  # No entry-time decisions may use the settlement data.
+                  with ThreadPoolExecutor(max_workers=3) as pool:
+                      for s,out in zip(syms,pool.map(lambda s:settlement(s,settle),syms)): finals[s]=out
+                  coverage.append(dict(freq=freq,day=str(day),expiry=str(expiry),expected_move=em,iv=iv,rv7=rv7,har=har,blend=blend,har_train_rows=ntrain,probes=len(pre),settlements=finals))
+                  for sym,data in traded.items():
+                      day_audit["liquidity"].append(dict(symbol=sym,preentry_positive_minutes=sum(en-300<=t<en and p[2]>0 for t,p in data.items()),entry_positive_minutes=sum(en<=t<=en+900 and p[2]>0 for t,p in data.items()),abort_positive_minutes=sum(en+960<=t<=en+1800 and p[2]>0 for t,p in data.items()),settlement_status=finals[sym][1]))
+                  if any(x["source"]=="fallback_50_grid" for x in day_audit["strike_search"]):
+                      for v in vv: counts[v]["days_with_fallback_strikes"]+=1
+                  def fill(s,side,start,deadline,slip,slab):
+                      for t in range(start,deadline+1,60):
+                          row=traded[s].get(t)
+                          if row and row[0]>0 and row[2]>0 and t in spot:
+                              p=row[0]*(1+side*slip)
+                              return t,p,fee(spot[t][0],p,slab)
+                      return None
+                  # Matched eligibility is identical across policies and depends only on pre-entry information.
+                  scale="atm"; policy="liquid_wing"; slopes={}; ivs={}; geometry={}; eligibility=None
+                  if any((scale,k,policy) not in pairs for k in ("P","C")):
+                      eligibility="missing_strikes"
+                  else:
+                      for kind in ("P","C"):
+                          leg=pairs[scale,kind,policy]
+                          (ls,_),(ss,_)=leg
+                          lk=int(ls.split("-")[2]);sk=int(ss.split("-")[2]);width=abs(lk-sk)
+                          lp=pre[ls][en-60][1];sp=pre[ss][en-60][1]
+                          l_iv=single_iv(kind,f,lk,T,lp);s_iv=single_iv(kind,f,sk,T,sp)
+                          if not 0<sp-lp<width:
+                              eligibility="invalid_indicative_credit";break
+                          if l_iv is None or s_iv is None:
+                              eligibility="missing_forecast";break
+                          if not all(any(en-300<=t<en and p[2]>0 and p[0]>0 for t,p in traded[s].items()) for s,_ in leg):
+                              eligibility="preentry_liquidity_rejected";break
+                          slopes[kind]=(s_iv-l_iv)/abs(math.log(sk/lk))
+                          ivs[kind]=dict(short=s_iv,wing=l_iv)
+                          geometry[kind]=dict(short=sk,wing=lk,width=width,mark_credit=sp-lp)
+                  if eligibility is None and abs(slopes["P"]-slopes["C"])<=1e-12:
+                      eligibility="slope_tie"
+                  day_audit.update(relative_slopes=slopes,leg_ivs=ivs,geometry=geometry,matched_eligible=eligibility is None,matched_rejection=eligibility)
+                  for v in vv:
+                      _,_,policy,mode,slip,slab=v;c=counts[v]
+                      if eligibility is not None:c[eligibility]+=1;continue
+                      c["matched_eligible"]+=1
+                      higher=max(slopes,key=slopes.get);lower=min(slopes,key=slopes.get)
+                      kind={"fixed_put":"P","fixed_call":"C","higher_slope":higher,"lower_slope":lower}[mode]
+                      c["selected_put" if kind=="P" else "selected_call"]+=1
+                      family="bull_put" if kind=="P" else "bear_call"
+                      legs=pairs[scale,kind,policy]
+                      widths=[geometry[kind]["width"]]
+                      filled={}; cursor=en
+                      for group in (1,-1):
+                          group_indices=[i for i,(_,side) in enumerate(legs) if side==group]
+                          for i in group_indices:
+                              s,side=legs[i]
+                              a=fill(s,side,cursor,en+900,slip,slab)
+                              if a: filled[i]=a
+                          if any(i not in filled for i in group_indices): break
+                          cursor=max(filled[i][0] for i in group_indices)+60
+                      if not filled: c["no_fill"]+=1; continue
+                      complete=len(filled)==len(legs); c["full_entry" if complete else "partial_entry"]+=1
+                      # Abort partial positions, covering shorts before selling protection.
+                      exits={}; abort_failed=False
+                      if not complete:
+                          cursor=en+960
+                          for group in (-1,1):
+                              ids=[i for i in filled if legs[i][1]==group]
+                              if not ids: continue
+                              for i in ids:
+                                  s,side=legs[i]
+                                  a=fill(s,-side,cursor,en+1800,slip,slab)
+                                  if a: exits[i]=(*a,"abort")
+                              if any(i not in exits for i in ids):
+                                  abort_failed=True; break
+                              cursor=max(exits[i][0] for i in ids)+60
+                      # All residual legs settle at the official product settlement price. No mark replacement.
+                      for i in filled:
+                          if i in exits: continue
+                          s,side=legs[i]; p,status=finals[s]
+                          if p is None or settle-60 not in settle_spot: continue
+                          exits[i]=(settle,p,fee(settle_spot[settle-60][1],p,slab),"official_settlement")
+                      if len(exits)!=len(filled):
+                          c["unresolved"]+=1
+                          issues.append(dict(variant=labels[v],day=str(day),legs=legs,filled=filled,exits=exits,settlement=finals))
+                          continue
+                      gross=sum(legs[i][1]*(exits[i][1]-a[1]) for i,a in filled.items())*.001
+                      fees=sum(a[2]+exits[i][2] for i,a in filled.items()); net=gross-fees
+                      c["full_closed" if complete else "partial_closed"]+=1
+                      if abort_failed: c["partial_residual_settled"]+=1
+                      records.append(dict(variant=labels[v],freq=freq,family=family,day=str(day),expiry=str(expiry),legs=legs,widths=widths,filled=filled,exits=exits,full=complete,expected_move=em,iv=iv,rv7=rv7,har=har,blend=blend,mode=mode,policy=policy,relative_slopes=slopes,leg_ivs=ivs,geometry=geometry,selected_side=kind,gross=gross,fees=fees,net=net))
+                  print("DATE",freq,day,"settlements",sum(p is not None for p,_ in finals.values()),"/",len(finals),"records",len(records),flush=True)
+          summary=[]
+          for v in variants:
+              rr=[r for r in records if r["variant"]==labels[v]]
+              pnl=[r["net"] for r in rr]; gp=sum(x for x in pnl if x>0); gl=-sum(x for x in pnl if x<0)
+              row=dict(variant=labels[v],**dict(counts[v]),closed=len(rr),wins=sum(x>0 for x in pnl),losses=sum(x<0 for x in pnl),net_usd=sum(pnl),gross_usd=sum(r["gross"] for r in rr),fees_usd=sum(r["fees"] for r in rr),pf=gp/gl if gl else None,complete=bool(rr) and counts[v]["unresolved"]==0)
+              summary.append(row); print(json.dumps(row),flush=True)
+          report={"month":month,"scope":month+" entry cohort, daily all days, fixed 0.001 BTC per leg","limitations":["Bounded strike search, not full catalogue","Minute opens are proxies, not verified executable bid/ask","Pre-entry 5-minute positive volume filter may reduce participation","Two constant fee sensitivities 0.03%/10%, 0.01%/3.5% plus GST; not a historical date-specific schedule; settlement fee notional uses last perpetual close proxy","No margin/liquidation or intraday drawdown simulation","Daily entries include weekends. Entry fixed at 18:00 IST; no time optimization.","Partial abort residual held to official settlement if unavailable; unresolved settlement invalidates results"],"variants":summary}
+          for name,data in (("summary",report),("trades",records),("coverage",coverage),("unresolved",issues),("data_audit",audit)):
+              (root/(name+".json")).write_text(json.dumps(data,indent=2))
+          print("MONTH FINISHED",month,"records",len(records),"unresolved",len(issues),flush=True)
+          PY
+      - name: Upload monthly results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: btc-options-relative-skew-${{ matrix.month }}
+          path: options-settlement/
+          retention-days: 7
+          if-no-files-found: warn
+  aggregate:
+    if: always()
+    needs: monthly
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: btc-options-relative-skew-*
+          path: monthly
+      - name: Aggregate frozen results
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json,pathlib,collections,math,datetime
+          root=pathlib.Path("monthly")
+          out=pathlib.Path("relative-skew-results");out.mkdir(exist_ok=True)
+          months=[f"{y}-{m:02d}" for y in (2024,2025) for m in range(1,13)]
+          variants=collections.defaultdict(list); trades=collections.defaultdict(list)
+          unresolved=[]; missing=[]; allcoverage=[]; allaudit=[]
+          for m in months:
+              d=root/("btc-options-relative-skew-"+m)
+              try:
+                  report=json.loads((d/"summary.json").read_text())
+                  rr=json.loads((d/"trades.json").read_text())
+                  uu=json.loads((d/"unresolved.json").read_text())
+                  cc=json.loads((d/"coverage.json").read_text())
+                  aa=json.loads((d/"data_audit.json").read_text())
+                  assert report["month"]==m and len(report["variants"])==16
+              except (OSError,ValueError,AssertionError,KeyError) as e:
+                  missing.append(m);continue
+              for r in report["variants"]: variants[r["variant"]].append((m,r))
+              for r in rr: trades[r["variant"]].append(r)
+              unresolved.extend(uu); allcoverage.extend(cc); allaudit.extend(aa)
+          summary=[]; monthly=[]
+          for v,rows in sorted(variants.items()):
+              rr=trades[v]; counters=collections.Counter()
+              fields=("scheduled_dates","missing_underlying","missing_atm","invalid_iv","filter_rejected","missing_strikes","invalid_indicative_credit","preentry_liquidity_rejected","no_fill","full_entry","partial_entry","unresolved","full_closed","partial_closed","partial_residual_settled","recovered_hours","missing_hours_after_repair","days_with_recovered_hours","days_with_fallback_strikes","missing_forecast","slope_tie","matched_eligible","selected_put","selected_call")
+              for m,r in rows:
+                  for k in fields: counters[k]+=r.get(k,0)
+              # Use actual realization times per leg; assign fees and proceeds to execution month.
+              # For reporting closed-position returns, group by final exit, not entry cohort.
+              pnl={m:0. for m in months}; bymonth=collections.Counter(); missing_inputs=collections.Counter()
+              for m,r in rows:
+                  missing_inputs[m]=sum(r.get(k,0) for k in ("missing_underlying","missing_atm","invalid_iv","missing_strikes","missing_forecast"))
+              timed=[]
+              for r in rr:
+                  t=max(a[0] for a in r["exits"].values())
+                  m=datetime.datetime.fromtimestamp(t,datetime.timezone.utc).strftime("%Y-%m")
+                  if m not in pnl: raise ValueError("Out-of-sample exit "+m)
+                  pnl[m]+=r["net"];bymonth[m]+=1;timed.append((t,r["net"]))
+              gp=sum(r["net"] for r in rr if r["net"]>0); gl=-sum(r["net"] for r in rr if r["net"]<0)
+              eq=peak=100.;dd=0.
+              # Fixed $100 reference, closed-position DD only, not intraday risk or margin feasibility.
+              for t,x in sorted(timed):
+                  eq+=x;peak=max(eq,peak);dd=max(dd,(peak-eq)/peak*100)
+              active=sum(bymonth[m]>0 for m in months); pos=sum(pnl[m]>1e-12 for m in months)
+              row=dict(variant=v,**dict(counters),closed=len(rr),wins=sum(r["net"]>0 for r in rr),losses=sum(r["net"]<0 for r in rr),net_usd=sum(pnl.values()),gross_usd=sum(r["gross"] for r in rr),fees_usd=sum(r["fees"] for r in rr),pf=gp/gl if gl else None,avg_win_usd=gp/sum(r["net"]>0 for r in rr) if gp else None,avg_loss_usd=gl/sum(r["net"]<0 for r in rr) if gl else None,positive_months=pos,negative_months=sum(pnl[m]<-1e-12 for m in months),zero_months=24-pos-sum(pnl[m]<-1e-12 for m in months),active_months=active,months_at_least_1usd=sum(pnl[m]>=1 for m in months),worst_month_usd=min(pnl.values()),closed_trade_dd_pct=dd,year2024_usd=sum(pnl[m] for m in months if m.startswith("2024")),year2025_usd=sum(pnl[m] for m in months if m.startswith("2025")),all_jobs_present=not missing and len(rows)==24,accounting_complete=not missing and len(rows)==24 and counters["unresolved"]==0 and len(rr)>0,missing_input_days=sum(missing_inputs.values()))
+              full=[r for r in rr if r["full"]]
+              partial=[r for r in rr if not r["full"]]
+              risk=[max(r["widths"])*.001+sum(r["legs"][int(i)][1]*a[1]*.001+a[2] for i,a in r["filled"].items()) for r in full]
+              valid=[(r,k) for r,k in zip(full,risk) if k>0]
+              row.update(full_net_usd=sum(r["net"] for r in full),partial_net_usd=sum(r["net"] for r in partial),mean_complete_risk_normalized_return=sum(r["net"]/k for r,k in valid)/len(valid) if valid else None,max_terminal_loss_before_settlement_fees=max(risk) if risk else None,mean_width_points=sum(r["widths"][0] for r in full)/len(full) if full else None)
+              summary.append(row)
+              for m in months:
+                  monthly.append(dict(variant=v,month=m,net_usd=pnl[m] if not missing else None,closed=bymonth[m],missing_input_days=missing_inputs[m],entry_job_present=m not in missing))
+          summary.sort(key=lambda x:x["variant"])
+          report=dict(scope="2024-2025 entry cohort; exclude exits in 2026; PnL by final exit date",missing_jobs=missing,limitations=["16 predeclared cases: fixed bull put, fixed bear call, higher or lower relative short-versus-wing IV slope, two fees and two slippages. Identical matched pre-entry eligibility across strategies, same ATM straddle strike distance and liquid wing rule. Slope=(short IV-wing IV)/absolute log strike spacing. No directional prediction claimed; credit verticals have directional exposure and widths/moneyness can differ. Mark IV uses perpetual forward proxy and is not executable. Terminal-risk normalized complete-position diagnostic does not replace partial-entry costs or margin simulation. Research adaptation inspired by Implied volatility slopes and jumps in bitcoin options market (2024), not replication or proven mispricing. No fitted thresholds, no 2026 observations.","Incomplete strike catalogue and missing input days remain","Fee scenarios unverified; bid/ask unavailable; margin and intraday DD not modeled","Monthly PnL allocates entire closed-position net to final exit month; no month-end mark-to-market","$100 reference fixed position size, no compounding; $1 target is reference capital only"],variants=summary)
+          for name,data in (("summary",report),("monthly",monthly),("trades",dict(trades)),("unresolved",unresolved),("coverage",allcoverage),("data_audit",allaudit)):
+              (out/(name+".json")).write_text(json.dumps(data,indent=2))
+          audit_summary=dict(days=len(allaudit),missing_hour_instances=sum(a["missing_hours"] for a in allaudit),recovered_hour_instances=sum(a["recovered_hours"] for a in allaudit),fallback_strikes=sum(x["source"]=="fallback_50_grid" for a in allaudit for x in a["strike_search"]),unresolved_strike_searches=sum(x["source"]=="missing" for a in allaudit for x in a["strike_search"]),contracts_with_no_preentry_trades=sum(x["preentry_positive_minutes"]==0 for a in allaudit for x in a["liquidity"]))
+          (out/"data_audit_summary.json").write_text(json.dumps(audit_summary,indent=2))
+          print("COVERAGE_AUDIT",json.dumps(audit_summary))
+          diagnostics=[]
+          for freq in ("daily",):
+              group=[a for a in allaudit if a["freq"]==freq]
+              diag=[a["forecast_diagnostic"] for a in group if "forecast_diagnostic" in a]
+              row=dict(freq=freq,scheduled=len(group),forecast_attempts=len(diag),current_features_missing=sum(not d["current_feature_complete"] for d in diag),insufficient_training_rows=sum(d["training_rows"]<60 for d in diag),fit_unavailable=sum(not d["fit_available"] for d in diag),nonpositive_or_missing_prediction=sum(not d["positive_prediction"] for d in diag),valid_har=sum(a.get("har") is not None for a in group),liquid_wing_queries=sum(x.get("liquid_required",False) for a in group for x in a["strike_search"]),liquid_wing_found=sum(x.get("liquid_required",False) and x["selected"] is not None for a in group for x in a["strike_search"]),illiquid_candidates=sum(x.get("illiquid_candidates",0) for a in group for x in a["strike_search"]))
+              diagnostics.append(row)
+              print("FORECAST_COVERAGE",json.dumps(row),flush=True)
+          (out/"forecast_coverage.json").write_text(json.dumps(diagnostics,indent=2))
+          # Monthly results are retained in artifact to keep logs manageable.
+          matched=[a for a in allaudit if a.get("matched_eligible")]
+          print("SKEW_COVERAGE",json.dumps(dict(scheduled=len(allaudit),matched=len(matched),higher_put=sum(a["relative_slopes"]["P"]>a["relative_slopes"]["C"] for a in matched),higher_call=sum(a["relative_slopes"]["C"]>a["relative_slopes"]["P"] for a in matched),rejections=dict(collections.Counter(a.get("matched_rejection") or "earlier_missing_inputs" for a in allaudit if not a.get("matched_eligible"))))),flush=True)
+          print("MISSING_MONTHS",json.dumps(missing))
+          for r in summary: print(json.dumps(r),flush=True)
+          if missing or len(summary)!=16: raise SystemExit("Incomplete monthly workflow coverage")
+          PY
+      - name: Upload combined training report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: btc-options-combined-relative-skew
+          path: relative-skew-results/
+          retention-days: 14
+          if-no-files-found: warn
