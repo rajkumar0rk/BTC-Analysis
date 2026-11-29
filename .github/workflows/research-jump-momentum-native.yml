@@ -1,0 +1,50 @@
+name: Research jump and momentum native 2024 2025
+on:
+  push:
+    branches: ['research/jump-reversal-native-2024-2025']
+permissions:
+  contents: read
+jobs:
+  research:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {family: jump_reversal, tf: 5}
+          - {family: jump_reversal, tf: 15}
+          - {family: jump_reversal, tf: 30}
+          - {family: jump_reversal, tf: 60}
+          - {family: jump_continuation, tf: 5}
+          - {family: jump_continuation, tf: 15}
+          - {family: jump_continuation, tf: 30}
+          - {family: volume_momentum, tf: 15}
+          - {family: volume_momentum, tf: 30}
+          - {family: volatility_momentum, tf: 15}
+          - {family: volatility_momentum, tf: 30}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            src
+            scripts/research_jump_momentum_native.py
+            data/delta_india/BTCUSD/1m
+            data/delta_india/BTCUSD/2024_verified_archive
+            data/delta_india/BTCUSD/institutional/history/mark_1m
+            data/delta_india/BTCUSD/institutional/history/funding_1h
+            data/delta_india/BTCUSD/institutional/history_manifest.json
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6 pandas==2.2.3 numba==0.61.2
+      - name: Screen and native confirm
+        env:
+          PYTHONPATH: src
+        run: python -u scripts/research_jump_momentum_native.py --family ${{ matrix.family }} --tf ${{ matrix.tf }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jump-${{ matrix.family }}-${{ matrix.tf }}
+          path: jump-output/
+          if-no-files-found: error
