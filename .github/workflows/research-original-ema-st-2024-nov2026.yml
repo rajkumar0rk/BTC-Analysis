@@ -1,0 +1,122 @@
+name: Original EMA ST 2024 and November 2026 replay
+on:
+  push:
+    branches: ['research/original-ema-st-2024-nov2026-replay']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: f0330fcec61f7c115d13f93e2b766fa722519e71
+          path: original_isolated
+          sparse-checkout: |
+            scripts
+            vps-btc-ema-st
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 0a777a376ef07254673c65e9af8b3e7a3cafa60d
+          path: original_pm
+          sparse-checkout: |
+            scripts
+            vps-btc-ema-st
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6 pandas==2.2.3 numba==0.61.2
+      - run: |
+          cat > scripts/_original_ema_st_replay.py <<'PY'
+          import sys,json,hashlib,math
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          ROOT=Path.cwd()
+          sys.path.insert(0,str(ROOT/'original_isolated/scripts'))
+          sys.path.insert(0,str(ROOT/'original_pm/scripts'))
+          from replay_btc_ema_st_screenshot import indicators
+          import replay_btc_eth_portfolio_margin as pm
+          import replay_eth_ema_st_preliq_fixed_0p20 as iso
+          sys.path.insert(0,str(ROOT/'scripts'))
+          import research_rsi14_reversal_multiple_r_2024 as btc24
+          out=ROOT/'scratch/original_ema_st_replay';out.mkdir(parents=True,exist_ok=True)
+          def aggregate(df):
+              ts=df.time.to_numpy(dtype=np.int64)
+              assert len(ts)>0 and np.all(np.diff(ts)==60)
+              df=df.copy();df['dt']=pd.to_datetime(df.time,unit='s',utc=True)
+              df=df.set_index('dt')
+              b=df.resample('15min',origin='epoch',label='left',closed='left').agg({'open':'first','high':'max','low':'min','close':'last','volume':'sum','time':'count'})
+              assert (b.time==15).all()
+              return indicators(b.drop(columns='time'))
+          def read(path,sha,n):
+              assert hashlib.sha256(path.read_bytes()).hexdigest()==sha,path
+              d=pd.read_csv(path,compression='gzip')
+              assert len(d)==n and (d.high>=d[['open','close']].max(axis=1)).all() and (d.low<=d[['open','close']].min(axis=1)).all()
+              return d[['time','open','high','low','close','volume']]
+          def regular(asset):
+              p=ROOT/f'data/delta_india/{asset}USD/1m'
+              m=json.loads((p/'manifest.json').read_text())
+              return aggregate(pd.concat([read(p/x['file'],x['sha256_gzip'],x['observed_candles']) for x in m['partitions'] if x['missing_minutes']==0],ignore_index=True))
+          def eth24(months):
+              dfs=[]
+              for month in months:
+                  p=ROOT/f'data/delta_india/2024_recovery_candidates/ETHUSD/{month}'
+                  x=next(a for a in json.loads((p/'manifest.json').read_text())['series'] if a['series']=='trade_1m')
+                  assert x['missing']==0 and x['synthetic_rows']==0 and x['overlap_conflicts']==0
+                  dfs.append(read(p/x['file'],x['sha256'],x['observed']))
+              return aggregate(pd.concat(dfs,ignore_index=True))
+          def run(b,asset,kind,offer):
+              if kind=='isolated':
+                  z,s=iso.replay(b,0,'threshold',guarded=False,offer=offer)
+                  profit='change_usd';wallet='portfolio_after_usd';reason='exit_reason'
+              else:
+                  z,s=pm.replay(b,asset,0,.01,offer,'threshold')
+                  profit='net_pnl_usd';wallet='wallet_after_usd';reason='reason'
+              return z,s,profit,wallet,reason
+          def report(b,asset,kind,period,offer,nov=False,expected=None):
+              z,s,profit,wallet,reason=run(b,asset,kind,offer)
+              if expected is not None:
+                  assert math.isclose(s['net_profit_usd'],expected,abs_tol=.011),(asset,kind,s['net_profit_usd'],expected)
+              if len(z):
+                  groups=z.groupby('exit_month_ist')
+                  months={str(k):dict(net=round(float(g[profit].sum()),4),trades=len(g),win_rate=round(float((g[profit]>0).mean()*100),2)) for k,g in groups}
+              else:months={}
+              sub=z[z.exit_month_ist=='2026-11'] if nov and len(z) else z
+              p=sub[profit] if len(sub) else pd.Series(dtype=float)
+              gain=float(p[p>0].sum());loss=-float(p[p<0].sum())
+              opening=float(sub[wallet].iloc[0]-p.iloc[0]) if len(sub) else 100.
+              equity=peak=opening;dd=0.
+              for n in p:
+                  equity+=n;peak=max(peak,equity);dd=max(dd,(peak-equity)/peak*100)
+              row=dict(asset=asset,model=kind,period=period,offer=offer,start=str(b.index[0]),end=str(b.index[-1]+pd.Timedelta(minutes=15)),trades=len(sub),net=round(float(p.sum()),4),win_rate=round(float((p>0).mean()*100),2) if len(p) else None,pf=round(gain/loss,4) if loss else None,dd_pct=round(dd,3),liquidations=int((sub[reason]=='liquidation').sum()) if len(sub) else 0,opening=round(opening,4),ending=round(equity,4),open_at_end=s.get('open_trade_at_end',s.get('open_position_at_end')),months=({k:v for k,v in months.items() if k=='2026-11'} if nov else months))
+              print('RESULT',json.dumps(row,allow_nan=False),flush=True)
+              z.to_csv(out/f'{asset}_{kind}_{period}_{offer}.csv.gz',index=False,compression='gzip')
+              return row
+          btc=regular('BTC');eth=regular('ETH')
+          b24=aggregate(pd.DataFrame([(t,float(o),float(h),float(l),float(c),float(v)) for t,o,h,l,c,v in btc24.candles_2024()],columns=['time','open','high','low','close','volume']))
+          e24a=eth24(['2024-05']);e24b=eth24(['2024-10','2024-11','2024-12'])
+          result=[]
+          for asset,kind,b,oldend,expected,blocks in [('BTC','portfolio',btc,'2026-11-19',778.3418,[('2024',b24)]),('ETH','portfolio',eth,'2026-11-18',1840.4477,[('2024_may',e24a),('2024_oct_dec',e24b)]),('ETH','isolated',eth,'2026-11-18',1912.6697,[('2024_may',e24a),('2024_oct_dec',e24b)])]:
+              original=b[b.index<pd.Timestamp(oldend,tz='UTC')]
+              # Check actual source parity, do not substitute a different strategy if it fails.
+              result.append(report(original,asset,kind,'original_parity',True,expected=expected))
+              for offer in (True,False):
+                  for label,bars in blocks:
+                      result.append(report(bars,asset,kind,label,offer))
+                  result.append(report(b,asset,kind,'nov2026',offer,nov=True))
+          (out/'results.json').write_text(json.dumps(result,indent=2,allow_nan=False))
+          PY
+          python scripts/_original_ema_st_replay.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: original-ema-st-replay
+          path: scratch/original_ema_st_replay/
+          if-no-files-found: error
