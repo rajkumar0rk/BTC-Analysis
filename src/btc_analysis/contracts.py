@@ -75,6 +75,7 @@ class MarginMode(StrEnum):
 class IntrabarPolicy(StrEnum):
     STOP_FIRST = "stop_first"
     BOTH_PATHS = "both_paths"
+    COLOR = "color"
     TICK_SEQUENCE = "tick_sequence"
 
 
