@@ -1,0 +1,107 @@
+name: Upstox chart endpoint small read-only probe
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/upstox-chart-probe.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify supplied chart request and limited historical samples
+        shell: bash
+        run: |
+          python - <<'PY'
+          import urllib.request,urllib.parse,urllib.error,json,datetime as dt,math,time
+          base="https://service.upstox.com/chart/open/v3/candles"
+          key="MCX_FO|574841"
+          original=1795976999999
+          ist=dt.timezone(dt.timedelta(hours=5,minutes=30))
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def parse_time(x):
+              if isinstance(x,(int,float)) or (isinstance(x,str) and x.isdigit()):
+                  n=float(x)
+                  return dt.datetime.fromtimestamp(n/(1000 if n>1e11 else 1),ist)
+              t=dt.datetime.fromisoformat(str(x).replace("Z","+00:00"))
+              if t.tzinfo is None:raise ValueError("naive timestamp")
+              return t.astimezone(ist)
+          def arrays(obj,path="root",depth=0):
+              if depth>5:return []
+              if isinstance(obj,list):
+                  if obj and all(isinstance(x,(list,dict)) for x in obj):
+                      return [(path,obj)]
+                  return []
+              if isinstance(obj,dict):
+                  return [v for k,x in obj.items() for v in arrays(x,path+"."+k,depth+1)]
+              return []
+          def inspect_rows(rows):
+              ts=[]
+              for r in rows:
+                  try:
+                      if isinstance(r,list):
+                          t=parse_time(r[0]);o,h,l,c=map(float,r[1:5])
+                      elif isinstance(r,dict):
+                          t=parse_time(next(r[k] for k in ("timestamp","time","t","date","datetime") if k in r))
+                          def value(*keys):return float(next(r[k] for k in keys if k in r))
+                          o,h,l,c=value("open","o"),value("high","h"),value("low","l"),value("close","c")
+                      else:return None
+                      if not all(math.isfinite(x) for x in (o,h,l,c)) or not 0<l<=min(o,c)<=max(o,c)<=h:return None
+                      ts.append(t)
+                  except Exception:return None
+              if not ts or len(ts)!=len(set(ts)):return None
+              ts.sort()
+              diffs=[int((b-a).total_seconds()) for a,b in zip(ts,ts[1:])]
+              return dict(rows=len(ts),first=ts[0].isoformat(),last=ts[-1].isoformat(),min_spacing_seconds=min(diffs) if diffs else None,typical_spacing_seconds=max(set(diffs),key=diffs.count) if diffs else None),ts
+          def probe(label,interval,stamp,limit):
+              params=dict(instrumentKey=key,interval=interval,**{"from":stamp},limit=limit)
+              req=urllib.request.Request(base+"?"+urllib.parse.urlencode(params),headers={"Accept":"application/json","User-Agent":"upstox-history-research/1.0"})
+              result=dict(test=label,interval=interval,requested_from=dt.datetime.fromtimestamp(stamp/1000,ist).isoformat(),limit=limit)
+              try:
+                  with opener.open(req,timeout=25) as r:
+                      result["status"]=r.status
+                      body=r.read(5_000_001)
+                  if len(body)>5_000_000:
+                      result["reason"]="response_too_large"
+                  else:
+                      j=json.loads(body)
+                      result["top_level_type"]=type(j).__name__
+                      candidates=[]
+                      for path,rows in arrays(j):
+                          # Do not publish response values or unfamiliar key names.
+                          parsed=inspect_rows(rows)
+                          if parsed:candidates.append(parsed)
+                      if len(candidates)==1:
+                          info,ts=candidates[0];result.update(info);result["verified_ohlc"]=True
+                          print("CHART_PROBE",json.dumps(result),flush=True)
+                          return ts
+                      result["verified_ohlc"]=False
+                      result["array_lengths"]=[len(a) for p,a in arrays(j)][:10]
+              except urllib.error.HTTPError as e:
+                  result["status"]=e.code
+                  result["response_format"]="json" if "json" in e.headers.get("Content-Type","").lower() else "other"
+              except Exception as e:
+                  result["reason"]=type(e).__name__
+              print("CHART_PROBE",json.dumps(result),flush=True)
+              return None
+          # Exact supplied query, no account token, no cookies, no access-control workaround.
+          first=probe("exact_user_request","I60",original,500)
+          if first is None:raise SystemExit("Supplied endpoint did not return verified candle rows; stop")
+          time.sleep(1)
+          mins=probe("minute_interval_sample","I1",original,500)
+          if mins is None:raise SystemExit("Minute interval not verified; stop")
+          time.sleep(1)
+          earlier=int(min(mins).timestamp()*1000)-1
+          prev=probe("previous_page","I1",earlier,500)
+          print("PAGE_CHECK",json.dumps(dict(previous_page_verified=bool(prev),strictly_older=bool(prev and max(prev)<min(mins)),overlap=len(set(prev or [])&set(mins)))),flush=True)
+          # Same instrument key at past dates, NOT proof of expired contract identity.
+          for y in (2025,2024):
+              time.sleep(1)
+              stamp=int(dt.datetime(y,12,30,23,59,59,tzinfo=ist).timestamp()*1000)
+              probe("historical_year_"+str(y),"I1",stamp,20)
+          print("CHART_DONE",json.dumps(dict(raw_data_published=False,expired_contract_identity_verified=False,full_download=False)),flush=True)
+          PY
