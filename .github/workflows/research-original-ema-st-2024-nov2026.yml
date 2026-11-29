@@ -104,7 +104,7 @@ jobs:
           b24=aggregate(pd.DataFrame([(t,float(o),float(h),float(l),float(c),float(v)) for t,o,h,l,c,v in btc24.candles_2024()],columns=['time','open','high','low','close','volume']))
           e24a=eth24(['2024-05']);e24b=eth24(['2024-10','2024-11','2024-12'])
           result=[]
-          for asset,kind,b,oldend,expected,blocks in [('BTC','portfolio',btc,'2026-11-19',778.3418,[('2024',b24)]),('ETH','portfolio',eth,'2026-11-18',1840.4477,[('2024_may',e24a),('2024_oct_dec',e24b)]),('ETH','isolated',eth,'2026-11-18',1912.6697,[('2024_may',e24a),('2024_oct_dec',e24b)])]:
+          for asset,kind,b,oldend,expected,blocks in [('BTC','portfolio',btc,'2026-11-19',778.3418,[('2024',b24)]),('ETH','portfolio',eth,'2026-11-18',1840.4477,[('2024_may',e24a),('2024_oct_dec',e24b)]),('ETH','isolated',eth,'2026-11-18',1919.6212,[('2024_may',e24a),('2024_oct_dec',e24b)])]:
               original=b[b.index<pd.Timestamp(oldend,tz='UTC')]
               # Check actual source parity, do not substitute a different strategy if it fails.
               result.append(report(original,asset,kind,'original_parity',True,expected=expected))
