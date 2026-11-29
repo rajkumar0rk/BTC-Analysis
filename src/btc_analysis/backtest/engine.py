@@ -383,14 +383,15 @@ def run_backtest(config: BacktestConfig, strategy_factory: Callable[[], BaseStra
         ("Linear 1x collateral cap only; no exchange margin, funding, spread or liquidation." if margin_profile is None else
          ("Single unhedged perpetual stress-margin reference; no exchange portfolio certification." if config.margin_mode is MarginMode.PORTFOLIO else ("Explicit single-position whole-notional bracket simulation; not certified exchange rules." if getattr(margin_profile,"tiers",()) else "Explicit single-position fixed-tier linear margin simulation; not certified exchange rules."))),
         ("No risk stream used." if margin_profile is None else
-         ("Mark-first paired OHLC vertices; bounded partial reductions with full fallback at modeled mark, adverse slippage and explicit fee; strategy halted after first step." if getattr(margin_profile,"partial_policy",None) else "Mark-first paired OHLC vertices; liquidation modeled as full close at mark with adverse slippage and explicit fee; halt after liquidation.")),
+         (("Paired Color segment events and vertices; mark-based risk checks precede trade orders at each modeled event. " if config.intrabar_policy is IntrabarPolicy.COLOR else "Mark-first paired OHLC vertices. ")+
+          ("Bounded partial reductions with full fallback at modeled mark, adverse slippage and explicit fee; strategy halted after first step." if getattr(margin_profile,"partial_policy",None) else "Liquidation modeled as full close at mark with adverse slippage and explicit fee; halt after liquidation."))),
         ("Funding excluded." if not config.costs.include_funding else
          "Funding supplied as explicit settlement events, applied before opening orders at each boundary."),
         "OHLC paths are assumptions; limit touch assumes full fill, no volume or queue modeling.",
         ("Color: bullish OLHC, bearish OHLC, doji nearer extreme (tie low); "
-         "paired trade/mark linear segments, mark-triggered reduce-only stop markets, "
-         "liquidation checked at modeled events and vertices, not exact crossing times; "
-         "not observed ticks." if config.intrabar_policy is IntrabarPolicy.COLOR else "Legacy fixed/adverse-first scenario semantics."),
+         + ("paired trade/mark linear segments, mark-triggered reduce-only stop markets, "
+            "liquidation checked at modeled events and vertices, not exact crossing times; " if margin_profile is not None else "trade-price path only, no mark-based stop simulation; ")
+         + "not observed ticks." if config.intrabar_policy is IntrabarPolicy.COLOR else "Legacy fixed/adverse-first scenario semantics."),
         "Intrabar fills have bar-close availability timestamps, not observed tick timestamps.",
         "Adverse-first is a heuristic; two fixed paths are scenarios, not worst-case bounds.",
         ("Optional conservative single-entry full-close fee waiver with explicit effective period; no voucher or partial-close modeling." if margin_profile is not None and margin_profile.scalp_window_seconds else "Fees use configured bps; no venue-specific rebates, offers or fee rounding."),

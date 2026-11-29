@@ -29,7 +29,7 @@ class ColorTests(unittest.TestCase):
                 r=run(cfg(policy=IntrabarPolicy.COLOR),Bracket,data).scenarios[0]
                 self.assertEqual(r.path,"color")
                 self.assertEqual(r.net_pnl,D(expected))
-                self.assertEqual(r.evidence[-1].path,path)
+                self.assertEqual(r.execution_evidence[-1].path,path)
 
     def test_mark_only_stop_uses_trade_fill(self):
         c,p=setup()
@@ -65,6 +65,34 @@ class ColorTests(unittest.TestCase):
                 scalp_effective_start=T,scalp_effective_end=end)
             data=bars([(100,100,100,100)]*33)
             r=execute(c,p,S,marks=data,trades=data).scenarios[0]
+            self.assertEqual(r.fees,expected)
+
+    def test_short_mark_crossing_interpolates_trade_price(self):
+        class S(BaseStrategy):
+            fixed_point_bracket=(D(3),D(10))
+            def on_start(self,c):submit(c,"entry",Side.SELL)
+        c,p=setup()
+        c=replace(c,intrabar_policy=IntrabarPolicy.COLOR)
+        trade=bars([(100,104,100,100)]+[(100,100,100,100)]*3)
+        mark=bars([(100,106,100,100)]+[(100,100,100,100)]*3)
+        r=execute(c,p,S,marks=mark,trades=trade).scenarios[0]
+        self.assertEqual(r.fills[-1].reason,"fixed_point_stop")
+        self.assertEqual(r.fills[-1].price,D(102))
+        self.assertEqual(r.net_pnl,D(-2))
+
+    def test_intrabar_close_at_thirty_minute_boundary(self):
+        for index,expected in [(29,D(".05")),(30,D(".105"))]:
+            c,p=setup()
+            end=T+timedelta(minutes=33)
+            c=replace(c,end_utc=end,datasets=tuple(replace(ds,end_utc=end) for ds in c.datasets),
+                intrabar_policy=IntrabarPolicy.COLOR,costs=replace(c.costs,taker_bps=D(5),maker_bps=D(5)))
+            p=replace(p,effective_end=end,scalp_window_seconds=1800,
+                scalp_effective_start=T,scalp_effective_end=end)
+            rows=[(100,100,100,100)]*33
+            rows[index]=(100,110,100,110)
+            data=bars(rows)
+            r=execute(c,p,Bracket,marks=data,trades=data).scenarios[0]
+            self.assertEqual(r.fills[-1].reason,"fixed_point_target")
             self.assertEqual(r.fees,expected)
 
     def test_funding_is_not_optional_when_enabled(self):
