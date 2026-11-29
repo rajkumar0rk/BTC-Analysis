@@ -10,6 +10,10 @@ OUT=Path("analysis/fems2022_stochastic")
 def replay(o,h,l,c,signals,atr,opp,sl,rr):
     rows=[]
     side=0
+    start=0
+    entry=0.0
+    stop=0.0
+    target=0.0
     for i in range(len(o)):
         if side and opp[i]==-side:
             rows.append((start,i,side,entry,o[i],side*(o[i]-entry)-.00059*(entry+o[i])))
@@ -41,11 +45,11 @@ def load(sym):
                 if candidate.exists():p=candidate
             if not p.exists():continue
             d=pd.read_csv(p)
-            d.index=pd.to_datetime(d.time,unit="s",utc=True)
+            d.index=pd.to_datetime(d.time,unit="s",utc=True).astype("datetime64[ns, UTC]")
             a=pd.Timestamp(key+"-01",tz="UTC");b=a+pd.offsets.MonthBegin()
             d=d.loc[(d.index>=a)&(d.index<b),["open","high","low","close"]]
-            expected=pd.date_range(a,b,freq="min",inclusive="left")
-            if not d.index.equals(expected) or not np.isfinite(d.to_numpy()).all() or (d.low<=0).any() or (d.high<d[["open","close"]].max(axis=1)).any() or (d.low>d[["open","close"]].min(axis=1)).any():
+            expected=pd.date_range(a,b,freq="min",inclusive="left").astype("datetime64[ns, UTC]")
+            if not np.array_equal(d.index.asi8,expected.asi8) or not np.isfinite(d.to_numpy()).all() or (d.low<=0).any() or (d.high<d[["open","close"]].max(axis=1)).any() or (d.low>d[["open","close"]].min(axis=1)).any():
                 print("SKIP incomplete/invalid",sym,key);continue
             parts.append(d)
     if not parts:raise RuntimeError("No complete months "+sym)
@@ -82,7 +86,9 @@ def run(sym,d):
                         for a,b,s,e,x,n in replay(*(g[col].to_numpy(dtype=float) for col in ("open","high","low","close")),sigs[v],atr,opp,sl,rr):
                             trades.append((g.index[int(b)],n,n/e))
                     z=pd.DataFrame(trades,columns=["exit","points","return"])
-                    net=z["return"].to_numpy()
+                    z['exit']=pd.to_datetime(z['exit'],utc=True)
+                    z['points']=z['points'].astype(float)
+                    net=z["return"].to_numpy(dtype=float)
                     equity=np.r_[0,np.cumsum(net)]
                     wins=net[net>0].sum();loss=-net[net<0].sum()
                     mon=z.groupby(z.exit.dt.strftime("%Y-%m"))["return"].sum() if len(z) else pd.Series(dtype=float)
@@ -100,4 +106,17 @@ def main():
     (OUT/"coverage.json").write_text(json.dumps(cov,indent=2))
     (OUT/"README.md").write_text("Independent trade-price Color screening, not native engine; fixed noncompounded normalized notional; 0.05% taker per side plus GST; no funding, mark, liquidation, slippage or scalper waiver. RSI simple 14, KD 14 with 1/3 smoothing, slope five bars (proxy for unspecified Lipschitz), E entry-day adverse change gate only, not paper's exact allocation. Opposite KD or ATR bracket exits; full closed-trade DD only. No 2026. All configurations exploratory, no independent holdout. Missing months excluded. Timestamp open-label assumption. No live validation.\n")
     print(f.sort_values("net_pct",ascending=False).head(20).to_string(index=False))
-if __name__=="__main__":main()
+def smoke():
+    o=np.array([100.,100.,100.]); h=np.array([104.,104.,104.]); l=np.array([96.,96.,96.])
+    c=np.array([101.,99.,100.]); zero=np.zeros(3,dtype=np.int64)
+    assert len(replay(o,h,l,c,zero,np.ones(3),zero,1,1))==0
+    sig=np.array([1,0,0],dtype=np.int64)
+    r=replay(o,h,l,c,sig,np.ones(3),zero,1,1)
+    assert len(r)==1 and r[0][4]==99.
+    sig=np.array([0,1,0],dtype=np.int64)
+    r=replay(o,h,l,c,sig,np.ones(3),zero,1,1)
+    assert len(r)==1 and r[0][4]==101.
+    print("Color smoke tests passed",flush=True)
+if __name__=="__main__":
+    smoke()
+    main()
