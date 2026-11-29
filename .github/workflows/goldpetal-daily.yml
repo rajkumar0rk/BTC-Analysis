@@ -1,0 +1,206 @@
+name: MCX Gold Petal contract-specific small-capital research
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/goldpetal-daily.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - run: pip install pandas numpy requests
+      - name: Download and audit MCX bhavcopies and test daily futures rules
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pandas as pd,numpy as np,requests,datetime as dt,re,io,json,pathlib,math,collections,concurrent.futures,time,hashlib
+          out=pathlib.Path("goldpetal-results");out.mkdir()
+          base="https://mtf.trading"
+          def get(url,params=None):
+              for attempt in range(4):
+                  try:
+                      r=requests.get(url,params=params,timeout=40)
+                      r.raise_for_status();return r.content
+                  except requests.RequestException:
+                      if attempt==3:raise
+                      time.sleep(2**attempt)
+          idx=get(base+"/mcx/index.json")
+          (out/"source_index.json").write_bytes(idx)
+          # Date index may expose ISO or compact date strings or date keys.
+          def collect(x):
+              if isinstance(x,dict):
+                  for k,v in x.items():yield from collect(k);yield from collect(v)
+              elif isinstance(x,list):
+                  for v in x:yield from collect(v)
+              elif isinstance(x,str):
+                  for m in re.findall(r"(?<!\d)202[45]-?\d{2}-?\d{2}(?!\d)",x):
+                      try:yield dt.datetime.strptime(m.replace("-",""),"%Y%m%d").date()
+                      except ValueError:pass
+          dates=sorted(set(collect(json.loads(idx))))
+          print("MCX_INDEX",len(dates),str(dates[:3]),str(dates[-3:]),flush=True)
+          assert 450<=len(dates)<=550,"Incomplete or unexpected date index"
+          def norm(s):return re.sub(r"[^a-z0-9]","",str(s).lower())
+          def download(day):
+              try:
+                  body=get(base+"/api/v1/mcx",dict(date=day.isoformat(),symbol="GOLDPETAL",instr="FUTCOM",format="csv",limit=100000))
+                  d=pd.read_csv(io.BytesIO(body))
+                  cols={norm(k):k for k in d.columns}
+                  def col(*names):
+                      for n in names:
+                          if norm(n) in cols:return d[cols[norm(n)]]
+                      raise ValueError("Missing "+str(names)+"; columns="+str(list(d.columns)))
+                  sym=col("Symbol","TckrSymb").astype(str).str.upper().str.strip()
+                  typ=col("InstrumentName","Instrument","FinInstrmTp").astype(str).str.upper().str.strip()
+                  assert (sym=="GOLDPETAL").all() and (typ=="FUTCOM").all(),(sym.unique(),typ.unique())
+                  e=pd.to_datetime(col("ExpiryDate","XpryDt","expiry"),format="mixed",dayfirst=True,errors="raise")
+                  # ISO dates are explicitly parsed to avoid dayfirst ambiguity.
+                  es=col("ExpiryDate","XpryDt","expiry").astype(str)
+                  iso=es.str.fullmatch(r"\d{4}-\d{2}-\d{2}")
+                  if iso.any():e.loc[iso]=pd.to_datetime(es[iso],format="%Y-%m-%d")
+                  if any(norm(n) in cols for n in ("Date","TradeDate","TradDt","TradingDate")):
+                      ds=col("Date","TradeDate","TradDt","TradingDate").astype(str)
+                      dd=pd.to_datetime(ds,format="mixed",dayfirst=True,errors="raise")
+                      iso=ds.str.fullmatch(r"\d{4}-\d{2}-\d{2}")
+                      if iso.any():dd.loc[iso]=pd.to_datetime(ds[iso],format="%Y-%m-%d")
+                      assert (dd.dt.date==day).all()
+                  a=pd.DataFrame(dict(day=day,expiry=e.dt.date,open=col("Open","OpenPrice","OpnPric"),high=col("High","HighPrice","HghPric"),low=col("Low","LowPrice","LwPric"),close=col("Close","ClosePrice","ClsPric"),volume=col("Volume","TotalTradedVolume","TtlTradgVol","TradedContracts","NoOfContracts","TradedQty")))
+                  for k in ("open","high","low","close","volume"):a[k]=pd.to_numeric(a[k].astype(str).str.replace(",","",regex=False),errors="raise")
+                  a=a.drop_duplicates()
+                  assert not a.expiry.duplicated().any()
+                  assert (a.expiry>=day).all()
+                  a=a[a.volume>0].copy()
+                  assert (a[["open","high","low","close"]]>0).all().all()
+                  assert (a.high>=a[["open","close"]].max(axis=1)).all() and (a.low<=a[["open","close"]].min(axis=1)).all()
+                  assert len(a)>0,"No traded contracts"
+                  return day,a,hashlib.sha256(body).hexdigest(),None
+              except Exception as e:return day,None,None,str(e)
+          # Confirm schema and response before bulk requests.
+          sample=download(dates[0]);print("MCX_SAMPLE",str(sample[0]),sample[3],None if sample[1] is None else sample[1].to_string(index=False),flush=True)
+          assert sample[3] is None,sample[3]
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+              results=list(pool.map(download,dates))
+          failed=[dict(day=str(d),error=err) for d,a,h,err in results if err]
+          audit=dict(source=base,dates=len(dates),successful=len(dates)-len(failed),failed=failed,hashes={str(d):h for d,a,h,err in results if not err})
+          (out/"coverage.json").write_text(json.dumps(audit,indent=2))
+          print("MCX_COVERAGE",json.dumps({k:v for k,v in audit.items() if k!="hashes"}),flush=True)
+          assert not failed,"Archive incomplete; do not bridge missing data"
+          data=pd.concat([a for d,a,h,err in results],ignore_index=True).sort_values(["day","expiry"])
+          data.to_csv(out/"contract_bars.csv",index=False)
+          print("MCX_DATA",json.dumps(dict(rows=len(data),contracts=data.expiry.nunique(),first=str(dates[0]),last=str(dates[-1]),min_price=float(data.low.min()),max_price=float(data.high.max()))),flush=True)
+          # All signals calculated within each contract. No synthetic roll return.
+          lookup={}
+          for expiry,a in data.groupby("expiry"):
+              a=a.sort_values("day").set_index("day").copy()
+              # Require history on every archived session after first trade.
+              a=a.reindex([d for d in dates if a.index.min()<=d<=a.index.max()])
+              c=a.close
+              sma20=c.rolling(20).mean();sma50=c.rolling(50).mean()
+              a["trend"]=np.where(sma50.notna(),np.sign(sma20-sma50),np.nan)
+              a["momentum"]=np.sign(c/c.shift(20)-1)
+              hi=a.high.shift(1).rolling(20).max();lo=a.low.shift(1).rolling(20).min()
+              a["breakout"]=np.where(hi.notna()&lo.notna(),np.where(c>hi,1,np.where(c<lo,-1,0)),np.nan)
+              # RSI2 is fixed textbook benchmark; simple two-return RSI,
+              # not Wilder RSI. Opposite thresholds for both directions.
+              delta=c.diff();g=delta.clip(lower=0).rolling(2).sum();l=(-delta.clip(upper=0)).rolling(2).sum()
+              rs=100*g/(g+l);rs=rs.where((g+l)>0,50).where(g.notna()&l.notna())
+              a["reversion"]=np.where(rs.notna(),np.where(rs<10,1,np.where(rs>90,-1,0)),np.nan)
+              for day,row in a.iterrows():
+                  if pd.notna(row.close):lookup[(day,expiry)]=row
+          exps=sorted(data.expiry.unique())
+          # Use prior session only to select closest sufficiently distant
+          # contract. Keep holdings in same contract until exit. 14-calendar-day
+          # buffer is intentionally longer than five normal trading days.
+          def choose(prev,day):
+              return next((x for x in exps if (x-day).days>14 and (prev,x) in lookup),None)
+          def fee(price,side):
+              # conservative flat brokerage, statutory cost proxy, GST
+              return 1.18*(20+price*(.000021+.000001+.000001))+price*(.0001 if side<0 else .00002)
+          months=[f"{y}-{m:02d}" for y in (2024,2025) for m in range(1,13)]
+          summary=[];ledger=[];monthly=[]
+          for policy in ("trend","momentum","breakout","reversion"):
+            for budget in (1000,2000,5000,10000):
+             for margin in (.10,.15,.20):
+              for ticks in (1,3):
+               cash=float(budget);pos=None;pending_exit=False;halt=None;counts=collections.Counter();marks=[];rr=[];worst_intraday=0.;breach=False
+               for i,day in enumerate(dates):
+                  prev=dates[i-1] if i else None
+                  final=i==len(dates)-1
+                  if halt:break
+                  if pos:
+                      expiry=pos["expiry"];side=pos["side"]
+                      bar=lookup.get((day,expiry))
+                      if bar is None:
+                          halt="missing_held_contract_bar";break
+                      before=lookup.get((prev,expiry))
+                      sig=before[policy] if before is not None else np.nan
+                      # Signal exits: breakout/reversion opposite signal or
+                      # 10-session exit (fixed, not optimized); trend/momentum
+                      # exit when prior direction no longer agrees.
+                      age=i-pos["index"]
+                      signal_exit=(not np.isfinite(sig) or (sig!=side if policy in ("trend","momentum") else sig==-side or age>=10))
+                      if pending_exit or final or (expiry-day).days<=14 or signal_exit:
+                          px=float(bar.open)-side*ticks
+                          if px<=0:halt="invalid_exit_price";break
+                          cost=fee(px,-side);gross=side*(px-pos["entry_price"])
+                          net=gross-pos["fee"]-cost;cash+=gross-cost
+                          r=dict(policy=policy,budget=budget,margin=margin,ticks=ticks,entry=str(pos["day"]),exit=str(day),expiry=str(expiry),direction=side,entry_price=pos["entry_price"],exit_price=px,net=net,fees=pos["fee"]+cost,reason="margin_breach_next_open" if pending_exit else "end" if final else "expiry_buffer" if (expiry-day).days<=14 else "signal",cash_after=cash)
+                          rr.append(r);counts["closed"]+=1;pos=None
+                          if pending_exit:
+                              halt="margin_breach";marks.append((day,cash));break
+                          # Never immediately re-enter on an exit day.
+                          marks.append((day,cash));continue
+                  elif prev is not None and not final:
+                      expiry=choose(prev,day)
+                      if expiry is None:counts["no_contract"]+=1
+                      else:
+                          sig=lookup[(prev,expiry)][policy]
+                          if not np.isfinite(sig) or not sig:counts["no_signal"]+=1
+                          else:
+                              bar=lookup.get((day,expiry))
+                              if bar is None:counts["no_entry_bar"]+=1
+                              else:
+                                  side=int(sig);px=float(bar.open)+side*ticks
+                                  cost=fee(px,side)
+                                  # Margin scenario plus entry/exit charge buffer.
+                                  if cash<margin*px+cost+25:counts["unaffordable"]+=1
+                                  else:
+                                      cash-=cost
+                                      pos=dict(expiry=expiry,side=side,entry_price=px,fee=cost,index=i,day=day)
+                                      counts["entries"]+=1
+                  if pos:
+                      bar=lookup[(day,pos["expiry"])]
+                      side=pos["side"];adverse=float(bar.low if side==1 else bar.high)
+                      eq_low=cash+side*(adverse-pos["entry_price"])
+                      worst_intraday=min(worst_intraday,eq_low)
+                      # Diagnostic only: cannot reconstruct actual intraday
+                      # margin calls or liquidation. Flag and halt after next open.
+                      if eq_low<margin*adverse:
+                          pending_exit=True;breach=True;counts["margin_breach"]+=1
+                      eq=cash+side*(float(bar.close)-pos["entry_price"])
+                  else:eq=cash
+                  marks.append((day,eq))
+               complete=pos is None and halt in (None,"margin_breach")
+               if complete:assert abs(cash-budget-sum(r["net"] for r in rr))<1e-6
+               month_end={str(d)[:7]:eq for d,eq in marks};mp={};prev_eq=float(budget)
+               for m in months:
+                   # A halted account is carried in cash; no further trades.
+                   eq=month_end.get(m,prev_eq);mp[m]=eq-prev_eq;prev_eq=eq
+               peak=float(budget);dd=0.
+               for d,eq in marks:peak=max(peak,eq);dd=max(dd,(peak-eq)/peak*100)
+               gp=sum(r["net"] for r in rr if r["net"]>0);gl=-sum(r["net"] for r in rr if r["net"]<0)
+               row=dict(policy=policy,budget=budget,margin=margin,ticks=ticks,positions=len(rr),wins=sum(r["net"]>0 for r in rr),losses=sum(r["net"]<0 for r in rr),net_inr=cash-budget if complete else None,ending_cash=cash if complete else None,return_pct=(cash/budget-1)*100 if complete else None,pf=gp/gl if gl else None,positive_months=sum(x>1e-8 for x in mp.values()),negative_months=sum(x< -1e-8 for x in mp.values()),zero_months=sum(abs(x)<=1e-8 for x in mp.values()),year2024_inr=sum(v for m,v in mp.items() if m.startswith("2024")),year2025_inr=sum(v for m,v in mp.items() if m.startswith("2025")),daily_dd_pct=dd,margin_breach=breach,halt=halt,accounting_complete=complete,counts=dict(counts))
+               summary.append(row);ledger.extend(rr);monthly.extend(dict(policy=policy,budget=budget,margin=margin,ticks=ticks,month=m,marked_pnl=v) for m,v in mp.items());print("GOLDPETAL_RESULT",json.dumps(row),flush=True)
+          assert len(summary)==96
+          for name,obj in (("summary",summary),("ledger",ledger),("monthly",monthly)):
+              (out/(name+".json")).write_text(json.dumps(obj,indent=2))
+          (out/"limitations.json").write_text(json.dumps(["MCX daily bhavcopy via mtf.trading, 2024-2025 price dates only; date index archived and source response hashes saved. No independently verified official holiday calendar; coverage relative to source index, not definitive exchange coverage. Daily volume is not evidence of open liquidity. Contract-specific prices, no international gold substitute.","Fixed one gram lot, long and short, next-session open proxy, no top-ups, no same-day flip, closest eligible contract from previous day only. Exit 14 calendar days before expiry as conservative tender buffer; official tender calendar and historical contract specifications still require verification. No delivery modeled. If missing held contract bar, halt unresolved.","Flat 20 INR per order, GST, CTT, stamp and estimated exchange and regulatory charges. Fixed 1/3 rupee adverse tick slippage each side; actual historical costs and spread not verified. 10/15/20 percent fixed margin scenarios are not historical SPAN. Worst daily adverse extreme flags a hypothetical margin breach and next-open exit then halts account; actual liquidation/maintenance margin and intraday sequence unknown. Daily close equity drawdown, not intraday DD. No actual broker execution. No parameter optimization or 2026 price data."],indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: goldpetal-daily-2024-2025
+          path: goldpetal-results/
+          retention-days: 14
