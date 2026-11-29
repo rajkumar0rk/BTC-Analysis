@@ -20,7 +20,7 @@ jobs:
           import pandas as pd,numpy as np,datetime as dt,collections,json,pathlib,math,re,hashlib
           from huggingface_hub import HfApi,hf_hub_download
           repo="thetrademarkk/india-index-options-1m"
-          api=HfApi();revision=api.dataset_info(repo).sha
+          api=HfApi();revision="0f4800e43e6f96cec0794369d78eb4d3c4211ef5"
           files=api.list_repo_files(repo,repo_type="dataset",revision=revision)
           paths={dt.date.fromisoformat(p.split("/")[-1][:-8]):p for p in files if re.fullmatch(r"options/NIFTY/202[45]-\d\d-\d\d\.parquet",p)}
           assert len(paths)>80,(len(paths),sorted(paths))
@@ -78,14 +78,33 @@ jobs:
               gst=.18*(brokerage+exchange+ipft+sebi)
               return brokerage+exchange+ipft+sebi+gst+turnover*(stt+(.00003 if side==1 else 0))
           strategies=("long_straddle","short_straddle","long_strangle","short_strangle","iron_condor")
-          observed=[];coverage=[]
+          observed=[];coverage=[];duplicate_audit=[]
           for expiry,dd in sorted(expected.items()):
               raw=normalize(load(paths[expiry]))
               assert {"strike","option_type","expiry"}<=set(raw.columns),list(raw.columns)
               raw["kind"]=raw.option_type.astype(str).str.upper().replace({"CALL":"CE","PUT":"PE","C":"CE","P":"PE"})
               assert set(raw.kind.unique())<={"CE","PE"},set(raw.kind.unique())
               raw["strike"]=pd.to_numeric(raw.strike,errors="raise")
-              assert not raw.duplicated(["minute","kind","strike"]).any(),str(expiry)
+              # Identical OHLCV duplicates are safe to collapse; conflicting
+              # observations must never be resolved by choosing a favorable fill.
+              keys=["minute","kind","strike"]
+              payload=["open","high","low","close","volume"]
+              original_len=len(raw)
+              raw=raw.drop_duplicates(subset=keys+payload).copy()
+              exact_duplicates=original_len-len(raw)
+              conflict=raw.loc[raw.duplicated(keys,keep=False),keys].drop_duplicates()
+              # Remove ambiguous minutes, not entire future-discovered contract
+              # sessions, so a later bad candle cannot suppress an earlier signal.
+              # A missing minute is unavailable for entry/exit; the preexisting
+              # liquidity rules and persistent exit fallback handle missing data.
+              conflict_count=len(conflict)
+              if conflict_count:
+                  raw=raw.merge(conflict.assign(ambiguous=True),on=keys,how="left")
+                  raw=raw[raw.ambiguous.isna()].drop(columns="ambiguous")
+              assert not raw.duplicated(keys).any()
+              diag_dup=dict(expiry=str(expiry),original_rows=original_len,identical_duplicates_removed=exact_duplicates,conflicting_minutes_removed=conflict_count,remaining_rows=len(raw))
+              duplicate_audit.append(diag_dup)
+              print("DUPLICATE_AUDIT",json.dumps(diag_dup),flush=True)
               raw=raw[(raw.t.dt.date<=expiry)&(raw.t.dt.time>=dt.time(9,15))&(raw.t.dt.time<=dt.time(15,29))]
               books={}
               for key,g in raw.groupby(["kind","strike"]):
@@ -203,11 +222,11 @@ jobs:
                   summary.append(row);print("NIFTY_RESULT",json.dumps(row),flush=True)
                   monthly.extend(dict(strategy=name,slippage=slip,month=m,net_inr=x) for m,x in pnl.items())
           assert len(summary)==15
-          diag=dict(dataset=repo,revision=revision,expiries=len(expected),sessions=len(coverage),spot_days=len(days),gaps=gaps,special_sessions=special,missing_near_expiry=missing_expiry,observations=len(observed))
+          diag=dict(dataset=repo,revision=revision,expiries=len(expected),sessions=len(coverage),spot_days=len(days),gaps=gaps,special_sessions=special,missing_near_expiry=missing_expiry,observations=len(observed),identical_duplicates_removed=sum(x["identical_duplicates_removed"] for x in duplicate_audit),conflicting_minutes_removed=sum(x["conflicting_minutes_removed"] for x in duplicate_audit))
           print("NIFTY_COVERAGE",json.dumps(diag),flush=True)
-          for name,obj in (("summary",summary),("monthly",monthly),("ledger",ledger),("coverage",coverage),("coverage_summary",diag),("observed",observed)):
+          for name,obj in (("summary",summary),("monthly",monthly),("ledger",ledger),("coverage",coverage),("coverage_summary",diag),("observed",observed),("duplicate_audit",duplicate_audit)):
               (out/(name+".json")).write_text(json.dumps(obj,indent=2))
-          (out/"limitations.json").write_text(json.dumps(["Educational noncommercial third-party dataset; verify against NSE and broker candles before relying. Exact revision recorded. 2024-2025 only, no 2026 option files downloaded; index file filtered immediately. Nearest available expiry file within seven days; missing expiries, omitted strikes, missing sessions may bias result. Observed complete weekday index sessions only; holiday/special sessions excluded, official trading calendar not yet cross-checked.","Fixed 09:30 IST signal using completed preentry minute, 15:00 exit instruction, nearest weekly/monthly expiry, ATM 50 point strike grid, strangle distance based on preentry ATM straddle premium and condor wing equal rounded premium distance. Not optimized, not exact HAR BTC strategy. No dynamic hedging.","Positive-volume actual candle open proxy, sequential entries/short-first exits; no bid-ask, depth, queue, guaranteed size or atomic fills. Partial abort, delayed exit, persistent residual positions until expiry, overlap prevention. Expiry fallback intrinsic value on final index minute, not verified official settlement; exercise STT model excludes other potential settlement charges. Unresolved accounting halts variant.","Historical lot sizes 50/25/75 based on published nearest weekly/monthly expiry rules; monthly January 30 2025 exception; contract master not verified. Upstox flat 20 brokerage, historical STT and approximate exchange/IPFT/SEBI/GST/stamp rates; daily tax rounding and actual contract notes not verified. No capital, SPAN margin or liquidation model. Absolute INR PnL and closed PnL drawdown only, not account returns. Naked short structures research benchmarks with substantial risk, not recommendations."],indent=2))
+          (out/"limitations.json").write_text(json.dumps(["Identical duplicate OHLCV rows collapsed; all conflicting duplicate minutes excluded and audited, without choosing between conflicting prices or discarding entire days based on later observations. Missing ambiguous minutes can bias execution proxies; audit counts before interpreting results.","Educational noncommercial third-party dataset; verify against NSE and broker candles before relying. Exact revision recorded. 2024-2025 only, no 2026 option files downloaded; index file filtered immediately. Nearest available expiry file within seven days; missing expiries, omitted strikes, missing sessions may bias result. Observed complete weekday index sessions only; holiday/special sessions excluded, official trading calendar not yet cross-checked.","Fixed 09:30 IST signal using completed preentry minute, 15:00 exit instruction, nearest weekly/monthly expiry, ATM 50 point strike grid, strangle distance based on preentry ATM straddle premium and condor wing equal rounded premium distance. Not optimized, not exact HAR BTC strategy. No dynamic hedging.","Positive-volume actual candle open proxy, sequential entries/short-first exits; no bid-ask, depth, queue, guaranteed size or atomic fills. Partial abort, delayed exit, persistent residual positions until expiry, overlap prevention. Expiry fallback intrinsic value on final index minute, not verified official settlement; exercise STT model excludes other potential settlement charges. Unresolved accounting halts variant.","Historical lot sizes 50/25/75 based on published nearest weekly/monthly expiry rules; monthly January 30 2025 exception; contract master not verified. Upstox flat 20 brokerage, historical STT and approximate exchange/IPFT/SEBI/GST/stamp rates; daily tax rounding and actual contract notes not verified. No capital, SPAN margin or liquidation model. Absolute INR PnL and closed PnL drawdown only, not account returns. Naked short structures research benchmarks with substantial risk, not recommendations."],indent=2))
           PY
       - uses: actions/upload-artifact@v4
         if: always()
