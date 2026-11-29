@@ -8,13 +8,13 @@ OUT=Path("analysis/max10_overnight")
 OUT.mkdir(parents=True,exist_ok=True)
 FEE=.00059
 cal=xc.get_calendar("XNYS")
-sessions=cal.sessions_in_range("2024-01-01","2025-12-31")
+sessions=cal.sessions_in_range("2025-11-01","2026-11-17")
 closes=[cal.session_close(s) for s in sessions]
 opens=[cal.session_open(s)+pd.Timedelta(minutes=30) for s in sessions]
 for symbol in ("BTCUSD","ETHUSD"):
     frames=[]; coverage=[]
     retained=None
-    if symbol=="BTCUSD":
+    if False:
         archive=ROOT/symbol/"2024_verified_archive"
         old=[]
         for p in sorted((archive/"trade_1m").glob("2024-*.csv.gz")):
@@ -23,14 +23,18 @@ for symbol in ("BTCUSD","ETHUSD"):
             old.append(x)
         retained=pd.concat(old).sort_index()
         if not retained.index.is_unique: raise ValueError("duplicate retained BTC timestamps")
-    for y in (2024,2025):
+    for y in (2025,2026):
         for m in range(1,13):
+            if y==2025 and m<11:continue
+            if y==2026 and m>11:continue
             key=f"{y}-{m:02d}"
             p=ROOT/"2024_recovery_candidates"/symbol/key/"trade_1m.csv.gz" if y==2024 else ROOT/symbol/"1m"/(key+".csv.gz")
             a=pd.Timestamp(key+"-01",tz="UTC"); b=a+pd.offsets.MonthBegin()
+            if key=="2026-11": b=pd.Timestamp("2026-11-18",tz="UTC")
             if p.exists():
                 d=pd.read_csv(p)
                 d.index=pd.to_datetime(d.pop("time"),unit="s",utc=True)
+                d=d.loc[(d.index>=a)&(d.index<b)]
             elif y==2024 and retained is not None:
                 d=retained.loc[(retained.index>=a)&(retained.index<b)].copy()
             else:
@@ -80,6 +84,7 @@ for symbol in ("BTCUSD","ETHUSD"):
         high=signals.rolling(n,min_periods=n).max()
         trades=[]
         for i,t in enumerate(closes[:-1]):
+            if t.year!=2026:continue
             if selected and sessions[i].weekday() not in (0,1,4):continue
             if not np.isfinite(high.iloc[i]) or signals.iloc[i]<high.iloc[i]:continue
             # Require contiguous underlying history through exit; no gap bridging.
@@ -98,7 +103,7 @@ for symbol in ("BTCUSD","ETHUSD"):
             trades.append(dict(entry=t,exit=end,entry_price=entry,exit_price=exit,gross=gross,net=net,net_points=entry*net,month=end.tz_convert("Asia/Kolkata").strftime("%Y-%m"),reason=reason))
         tr=pd.DataFrame(trades,columns=["entry","exit","entry_price","exit_price","gross","net","net_points","month","reason"])
         tr.to_csv(OUT/f"{symbol}_{name}_trades.csv",index=False)
-        for year in (2024,2025):
+        for year in (2026, ):
             q=tr[tr.month.str.startswith(str(year)).astype(bool)] if len(tr) else tr
             r=q.net.astype(float); eq=np.r_[1.,(1+r).cumprod()]
             losses=-r[r<0].sum()
@@ -107,4 +112,4 @@ for symbol in ("BTCUSD","ETHUSD"):
                 q.groupby("month").net.agg(trades="size",net_return_pct=lambda x:100*((1+x).prod()-1)).to_csv(OUT/f"{symbol}_{name}_{year}_monthly.csv")
     pd.DataFrame(results).to_csv(OUT/f"{symbol}_summary.csv",index=False)
     print(symbol,pd.DataFrame(results).to_string(index=False))
-(OUT/"limitations.json").write_text(json.dumps({"funding":"not included: observations are not verified settlements","leverage":1,"slippage":0,"fees":"0.05% taker plus GST each side","time":"America/New_York actual exchange close including early closes; next session 10 AM","signal":"current close equals rolling N session closes including current","execution":"next minute open at boundary; Color OLHC/OHLC with nearest extreme doji for exits; traded-price proxy, no verified mark trigger","atr":"14-hour simple average true range of completed hours; fixed 1,2,3 multiples","lock":"1R fee break-even, each additional R locks previous R; no slippage","drawdown":"closed trade only","coverage":"complete UTC months only, gaps in warmup or holding window exclude trade"},indent=2))
+(OUT/"limitations.json").write_text(json.dumps({"funding":"not included: observations are not verified settlements","leverage":1,"slippage":0,"fees":"0.05% taker plus GST each side","time":"America/New_York actual exchange close including early closes; next session 10 AM","signal":"current close equals rolling N session closes including current","execution":"next minute open at boundary; Color OLHC/OHLC with nearest extreme doji for exits; traded-price proxy, no verified mark trigger","atr":"14-hour simple average true range of completed hours; fixed 1,2,3 multiples","lock":"1R fee break-even, each additional R locks previous R; no slippage","drawdown":"closed trade only","coverage":"complete UTC months plus common November 1-17 UTC prefix; 2025 Nov-Dec warmup only; gaps in warmup or holding window exclude trade"},indent=2))
