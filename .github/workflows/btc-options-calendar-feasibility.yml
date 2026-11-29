@@ -1,0 +1,228 @@
+name: BTC calendar spread feasibility 2024-2025
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/btc-options-calendar-feasibility.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        month: ["2024-01", "2024-02", "2024-03", "2024-04", "2024-05", "2024-06", "2024-07", "2024-08", "2024-09", "2024-10", "2024-11", "2024-12", "2025-01", "2025-02", "2025-03", "2025-04", "2025-05", "2025-06", "2025-07", "2025-08", "2025-09", "2025-10", "2025-11", "2025-12"]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: btc-options-combined-har-maturity
+          run-id: 46220587859
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Audit same-strike calendar liquidity and term structure
+        env:
+          RESEARCH_MONTH: ${{ matrix.month }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime as dt,json,math,pathlib,time,urllib.request,urllib.parse,os
+          from urllib.error import HTTPError
+          from concurrent.futures import ThreadPoolExecutor
+          UTC=dt.timezone.utc
+          def stamp(d,h=0,m=0):
+              return int(dt.datetime.combine(d,dt.time(h,m),UTC).timestamp())
+          base="https://api.india.delta.exchange/v2/history/candles"
+          def candles(symbol,start,end,res="1m"):
+              q=urllib.parse.urlencode(dict(symbol=symbol,start=start,end=end,resolution=res))
+              for attempt in range(4):
+                  try:
+                      req=urllib.request.Request(base+"?"+q,headers={"Accept":"application/json","User-Agent":"btc-options-pilot/1.0"})
+                      with urllib.request.urlopen(req,timeout=20) as r: j=json.load(r)
+                      if j.get("success") is not True or not isinstance(j.get("result"),list): raise ValueError(str(j)[:250])
+                      data={}
+                      for x in j["result"]:
+                          t=int(x["time"])
+                          if t in data or not start<=t<=end: raise ValueError("duplicate/outside candle")
+                          o,c,h,l=[float(x[k]) for k in ("open","close","high","low")]
+                          if not all(math.isfinite(p) for p in (o,c,h,l)) or min(o,c,h,l)<0 or l>min(o,c) or h<max(o,c): raise ValueError("invalid OHLC")
+                          data[t]=(o,c,float(x.get("volume") or 0))
+                      return data
+                  except HTTPError as e:
+                      if e.code not in (429,500,502,503,504): raise
+                      if attempt==3: raise
+                  except (TimeoutError, OSError, ValueError):
+                      if attempt==3: raise
+                  time.sleep(2**attempt)
+          # Expiry-only pilot; no future prices used for selection. One position per family at a time.
+          def public(path,params=None):
+              url="https://api.india.delta.exchange/v2/"+path
+              if params: url+="?"+urllib.parse.urlencode(params)
+              for i in range(3):
+                  try:
+                      req=urllib.request.Request(url,headers={"Accept":"application/json","User-Agent":"btc-options-settlement-research/1.0"})
+                      with urllib.request.urlopen(req,timeout=15) as r: j=json.load(r)
+                      if j.get("success") is not True: return None
+                      return j
+                  except HTTPError as e:
+                      if e.code in (400,404,422): return None
+                      if i==2: raise
+                  except OSError:
+                      if i==2: raise
+                  time.sleep(2**i)
+          def product(sym):
+              j=public("products/"+urllib.parse.quote(sym,safe=""))
+              if not j: return None
+              r=j.get("result")
+              return r if isinstance(r,dict) and r.get("symbol")==sym else None
+          def parse_ts(v):
+              if isinstance(v,(int,float)): return int(v)
+              try: return int(dt.datetime.fromisoformat(str(v).replace("Z","+00:00")).timestamp())
+              except (ValueError,TypeError): return None
+          def settlement(sym,settle):
+              p=product(sym)
+              if not p: return None,"product_unavailable"
+              try:
+                  value=float(p["settlement_price"])
+                  if not math.isfinite(value) or value<0 or parse_ts(p.get("settlement_time"))!=settle: return None,"invalid_settlement"
+                  if abs(float(p["contract_value"])-.001)>1e-12: return None,"unexpected_multiplier"
+                  return value,"official"
+              except (KeyError,TypeError,ValueError): return None,"missing_settlement"
+          def fee(s,p,slab):
+              rate,cap={"standard":(.0003,.10),"monsoon":(.00015,.05),"reduced":(.0001,.035)}[slab]
+              return min(s*rate,p*cap)*.001*1.18
+          # Hoang & Baur (2020), DOI 10.1002/fut.22144 motivates historical/IV forecast comparison.
+          # This is an adaptation, not a replication of their data or a published trading rule.
+          def N(x): return .5*(1+math.erf(x/math.sqrt(2)))
+          def implied(f,k,T,p):
+              if not (f>0 and k>0 and T>0 and abs(f-k)<p<f+k): return None
+              def value(v):
+                  a=v*math.sqrt(T)
+                  d1=math.log(f/k)/a+a/2; d2=d1-a
+                  return f*(2*N(d1)-1)-k*(2*N(d2)-1)
+              lo,hi=.0001,5.
+              if not value(lo)<=p<=value(hi): return None
+              for _ in range(50):
+                  mid=(lo+hi)/2
+                  if value(mid)<p: lo=mid
+                  else: hi=mid
+              return (lo+hi)/2
+          prior=pathlib.Path("prior")
+          report=json.loads((prior/"summary.json").read_text())
+          assert not report["missing_jobs"] and len(report["variants"])==32
+          audit=json.loads((prior/"data_audit.json").read_text())
+          days=[a for a in audit if a["freq"]=="daily"]
+          assert len(days)==730 and len({a["day"] for a in days})==730
+          month=os.environ["RESEARCH_MONTH"]
+          days=[a for a in days if a["day"].startswith(month)]
+          cutoff=dt.date(2026,1,1)
+          def examine(a):
+              day=dt.date.fromisoformat(a["day"]);near=dt.date.fromisoformat(a["expiry"])
+              assert dt.date(2024,1,1)<=day<near<cutoff
+              en=stamp(day,12,30);settle=stamp(near,12)
+              # Two-day and next Friday strictly after near expiry; same strike
+              # as frozen daily ATM pair, with no strike search based on future activity.
+              friday=near+dt.timedelta(days=(4-near.weekday())%7 or 7)
+              horizons={"two_day":day+dt.timedelta(days=2),"next_friday":friday}
+              search=a.get("strike_search",[])
+              atm=search[0] if search else {}
+              k=atm.get("selected");f=atm.get("target")
+              out=[]
+              for mode,far in horizons.items():
+                  if far>=cutoff:continue
+                  row=dict(day=str(day),near=str(near),far=str(far),mode=mode,strike=k,spot=f,near_iv=a.get("iv"),far_iv=None,forward_variance=None,legs=[])
+                  if k is None or not f or not a.get("iv"):
+                      row["reason"]="missing_frozen_atm";out.append(row);continue
+                  def sym(kind,expiry):return f"{kind}-BTC-{k}-{expiry.strftime('%d%m%y')}"
+                  def prices(s,start,end):
+                      assert start<=end<stamp(cutoff)
+                      return candles(s,start,end)
+                  def positive(book,t):return t in book and book[t][0]>0 and book[t][2]>0
+                  far_marks=[]
+                  for kind in ("C","P"):
+                      ns=sym(kind,near);fs=sym(kind,far)
+                      # completed mark candle available before entry
+                      mark=prices("MARK:"+fs,en-60,en-60).get(en-60)
+                      mark_px=mark[1] if mark and mark[1]>0 else None
+                      far_marks.append(mark_px)
+                      # Same frozen 5-minute activity and 15-minute long-first
+                      # execution windows; subsequent prices used for audit only.
+                      nbook=prices(ns,en-300,en+14*60)
+                      fbook=prices(fs,en-300,en+14*60)
+                      nactive=any(positive(nbook,t) for t in range(en-300,en,60))
+                      factive=any(positive(fbook,t) for t in range(en-300,en,60))
+                      eligible=bool(mark_px is not None and nactive and factive)
+                      ft=next((t for t in range(en,en+15*60,60) if positive(fbook,t)),None) if eligible else None
+                      nt=next((t for t in range(ft+60,en+15*60,60) if positive(nbook,t)),None) if ft is not None else None
+                      far_exit=None;official=None
+                      if nt is not None:
+                          eb=prices(fs,settle,settle+14*60)
+                          far_exit=next((t for t in range(settle,settle+15*60,60) if positive(eb,t)),None)
+                          official,status=settlement(ns,settle)
+                      row["legs"].append(dict(kind=kind,near_symbol=ns,far_symbol=fs,far_mark=mark_px,near_preentry_active=nactive,far_preentry_active=factive,eligible=eligible,long_fill_time=ft,short_fill_time=nt,paired_entry=nt is not None,far_exit_time=far_exit,near_settlement_verified=official is not None,complete_proxy_cycle=nt is not None and far_exit is not None and official is not None))
+                  if all(x is not None for x in far_marks):
+                      t1=(settle-en)/(365*86400);t2=(stamp(far,12)-en)/(365*86400)
+                      iv2=implied(f,k,t2,sum(far_marks))
+                      row["far_iv"]=iv2
+                      if iv2 is not None:
+                          row["forward_variance"]=(iv2**2*t2-a["iv"]**2*t1)/(t2-t1)
+                          row["near_iv_gt_far"]=a["iv"]>iv2
+                  row["reason"]="audited";out.append(row)
+              return out
+          rows=[]
+          with ThreadPoolExecutor(max_workers=2) as pool:
+              for rr in pool.map(examine,days):rows.extend(rr)
+          out=pathlib.Path("calendar-feasibility");out.mkdir()
+          (out/"rows.json").write_text(json.dumps(rows))
+          print("MONTH",month,"DATES",len(days),"ROWS",len(rows),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: calendar-feasibility-${{ matrix.month }}
+          path: calendar-feasibility/
+          retention-days: 14
+  aggregate:
+    needs: inspect
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: calendar-feasibility-*
+          path: monthly
+      - name: Aggregate coverage without claiming calendar PnL
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json,pathlib,statistics
+          months=[f"{y}-{m:02d}" for y in (2024,2025) for m in range(1,13)]
+          root=pathlib.Path("monthly")
+          rows=[];missing=[]
+          for m in months:
+              p=root/("calendar-feasibility-"+m)/"rows.json"
+              if not p.exists():missing.append(m);continue
+              rows.extend(json.loads(p.read_text()))
+          assert not missing,missing
+          assert len({(r["day"],r["mode"]) for r in rows})==len(rows)
+          summary=[]
+          for mode in ("two_day","next_friday"):
+              for year in ("all","2024","2025"):
+                  rr=[r for r in rows if r["mode"]==mode and (year=="all" or r["day"].startswith(year))]
+                  iv=[r for r in rr if r["far_iv"] is not None]
+                  for kind in ("C","P"):
+                      ll=[l for r in rr for l in r["legs"] if l["kind"]==kind]
+                      row=dict(mode=mode,year=year,kind=kind,scheduled=len(rr),near_atm_available=sum(r["reason"]=="audited" for r in rr),same_strike_iv_pairs=len(iv),near_iv_gt_far=sum(r.get("near_iv_gt_far",False) for r in iv),negative_forward_variance=sum(r["forward_variance"]<0 for r in iv),median_near_iv=statistics.median(r["near_iv"] for r in iv) if iv else None,median_far_iv=statistics.median(r["far_iv"] for r in iv) if iv else None,far_mark_available=sum(l["far_mark"] is not None for l in ll),near_active=sum(l["near_preentry_active"] for l in ll),far_active=sum(l["far_preentry_active"] for l in ll),eligible=sum(l["eligible"] for l in ll),long_fills=sum(l["long_fill_time"] is not None for l in ll),paired_entries=sum(l["paired_entry"] for l in ll),far_exit_available=sum(l["far_exit_time"] is not None for l in ll),complete_proxy_cycles=sum(l["complete_proxy_cycle"] for l in ll))
+                      summary.append(row);print("CALENDAR_FEASIBILITY",json.dumps(row),flush=True)
+          out=pathlib.Path("calendar-feasibility-results");out.mkdir()
+          (out/"summary.json").write_text(json.dumps(summary,indent=2))
+          (out/"rows.json").write_text(json.dumps(rows))
+          (out/"limitations.json").write_text(json.dumps(["Data only 2024-2025; no 2026 observations. Frozen daily ATM strike and fixed 18 IST anchor. Nearest Friday strictly beyond near expiry; no day or strike optimization.","Feasibility only, not strategy PnL: prospective pre-entry eligible dates and subsequent possible positive-volume candle entry/exit windows reported separately. No selection on future exits. Independent per-date probes can overlap; not a trade ledger.","No executable bid/ask, queue priority, order size, margin offsets or liquidation verification. Near short settlement verified against official contract data; far exit window is a proxy, not a guarantee.","Same-strike ATM straddle IV uses perpetual as forward and zero rate; forward variance is an ATM approximation, not a model-free variance swap quote. Negative proxy forward variance not proof of arbitrage.","Long calendar static spread is not dynamic futures hedging, but contains a short option and requires margin/risk validation."],indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: btc-options-combined-calendar-feasibility
+          path: calendar-feasibility-results/
+          retention-days: 14
