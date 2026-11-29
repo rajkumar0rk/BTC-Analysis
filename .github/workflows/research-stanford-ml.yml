@@ -1,0 +1,26 @@
+name: Stanford ML 2024 training 2025 test
+on:
+  push:
+    branches: [research/stanford-ml-2024-2025]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      OPENBLAS_NUM_THREADS: 2
+      OMP_NUM_THREADS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy pandas scikit-learn==1.7.2
+      - run: python scripts/research_stanford_ml_2024_2025.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stanford-ml-results
+          path: stanford_ml_results/
