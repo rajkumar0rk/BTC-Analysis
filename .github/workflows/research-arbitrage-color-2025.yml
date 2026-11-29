@@ -1,0 +1,35 @@
+name: BTC 2025 cross-exchange Color research
+on:
+  push:
+    branches: ['research/arbitrage-color-2025']
+    paths:
+      - 'scripts/research_arbitrage_color_2025.py'
+      - '.github/workflows/research-arbitrage-color-2025.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy pandas
+      - run: python scripts/research_arbitrage_color_2025.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arbitrage-color-2025
+          path: analysis/arbitrage_color_2025/
+      - name: Save research results on this branch only
+        if: github.ref == 'refs/heads/research/arbitrage-color-2025'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add analysis/arbitrage_color_2025
+          if ! git diff --cached --quiet; then
+            git commit -m "research: publish 2025 dual-futures Color proxy results"
+            git push origin HEAD:research/arbitrage-color-2025
+          fi
