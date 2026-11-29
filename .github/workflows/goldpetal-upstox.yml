@@ -1,0 +1,163 @@
+name: Gold Petal Upstox Basic Plus fee and daily protection research
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/goldpetal-upstox.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: goldpetal-daily-2024-2025
+          run-id: 46281361755
+          github-token: ${{ github.token }}
+          path: prior
+      - run: pip install pandas numpy
+      - name: Replay frozen data with Upstox fee models and causal daily protection
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pandas as pd,numpy as np,datetime as dt,json,pathlib,math,collections,itertools
+          p=pathlib.Path("prior")
+          out=pathlib.Path("goldpetal-upstox-results");out.mkdir()
+          data=pd.read_csv(p/"contract_bars.csv")
+          for k in ("day","expiry"):data[k]=pd.to_datetime(data[k],format="%Y-%m-%d").dt.date
+          dates=sorted(data.day.unique())
+          assert len(dates)==514 and len(data)==2188 and data.expiry.nunique()==29
+          assert dates[0]==dt.date(2024,1,1) and dates[-1]==dt.date(2025,12,31)
+          assert not data.duplicated(["day","expiry"]).any()
+          assert data.high.max()<40000
+          assert (data.volume>0).all()
+          # All signals calculated within each contract. No synthetic roll return.
+          lookup={}
+          for expiry,a in data.groupby("expiry"):
+              a=a.sort_values("day").set_index("day").copy()
+              # Require history on every archived session after first trade.
+              a=a.reindex([d for d in dates if a.index.min()<=d<=a.index.max()])
+              c=a.close
+              a["atr14"]=pd.concat([a.high-a.low,(a.high-c.shift(1)).abs(),(a.low-c.shift(1)).abs()],axis=1).max(axis=1,skipna=False).rolling(14).mean()
+              sma20=c.rolling(20).mean();sma50=c.rolling(50).mean()
+              a["trend"]=np.where(sma50.notna(),np.sign(sma20-sma50),np.nan)
+              a["momentum"]=np.sign(c/c.shift(20)-1)
+              hi=a.high.shift(1).rolling(20).max();lo=a.low.shift(1).rolling(20).min()
+              a["breakout"]=np.where(hi.notna()&lo.notna(),np.where(c>hi,1,np.where(c<lo,-1,0)),np.nan)
+              # RSI2 is fixed textbook benchmark; simple two-return RSI,
+              # not Wilder RSI. Opposite thresholds for both directions.
+              delta=c.diff();g=delta.clip(lower=0).rolling(2).sum();l=(-delta.clip(upper=0)).rolling(2).sum()
+              rs=100*g/(g+l);rs=rs.where((g+l)>0,50).where(g.notna()&l.notna())
+              a["reversion"]=np.where(rs.notna(),np.where(rs<10,1,np.where(rs>90,-1,0)),np.nan)
+              for day,row in a.iterrows():
+                  if pd.notna(row.close):lookup[(day,expiry)]=row
+          exps=sorted(data.expiry.unique())
+          # Use prior session only to select closest sufficiently distant
+          # contract. Keep holdings in same contract until exit. 14-calendar-day
+          # buffer is intentionally longer than five normal trading days.
+          def choose(prev,day):
+              return next((x for x in exps if (x-day).days>14 and (prev,x) in lookup),None)
+          def fee(price,side,day,plan):
+              exchange=.000026 if day<dt.date(2024,10,1) else .000021
+              brokerage=min(20. if plan=="basic" else 30.,price*.0005)
+              return 1.18*(brokerage+price*(exchange+.000001))+price*(.0001 if side<0 else .00002)
+          months=[f"{y}-{m:02d}" for y in (2024,2025) for m in range(1,13)]
+          summary=[];ledger=[];monthly=[]
+          for plan,mode,policy in itertools.product(("basic","plus"),("baseline","close_sl_1atr","close_sl_1atr_be_2atr"),("trend","momentum","breakout","reversion")):
+            for budget in (1000,2000,5000,10000):
+             for margin in (.10,.15,.20):
+              for ticks in (1,3):
+               cash=float(budget);pos=None;pending_exit=False;halt=None;counts=collections.Counter();marks=[];rr=[];worst_intraday=0.;breach=False
+               for i,day in enumerate(dates):
+                  prev=dates[i-1] if i else None
+                  final=i==len(dates)-1
+                  if halt:break
+                  if pos:
+                      expiry=pos["expiry"];side=pos["side"]
+                      bar=lookup.get((day,expiry))
+                      if bar is None:
+                          halt="missing_held_contract_bar";break
+                      before=lookup.get((prev,expiry))
+                      sig=before[policy] if before is not None else np.nan
+                      # Signal exits: breakout/reversion opposite signal or
+                      # 10-session exit (fixed, not optimized); trend/momentum
+                      # exit when prior direction no longer agrees.
+                      age=i-pos["index"]
+                      signal_exit=(not np.isfinite(sig) or (sig!=side if policy in ("trend","momentum") else sig==-side or age>=10))
+                      if pending_exit or final or (expiry-day).days<=14 or signal_exit or pos.get("risk_exit"):
+                          px=float(bar.open)-side*ticks
+                          if px<=0:halt="invalid_exit_price";break
+                          cost=fee(px,-side,day,plan)+(1.18*(75 if plan=="basic" else 50) if pending_exit else 0);gross=side*(px-pos["entry_price"])
+                          net=gross-pos["fee"]-cost;cash+=gross-cost
+                          r=dict(plan=plan,mode=mode,policy=policy,budget=budget,margin=margin,ticks=ticks,entry=str(pos["day"]),exit=str(day),expiry=str(expiry),direction=side,entry_price=pos["entry_price"],exit_price=px,net=net,fees=pos["fee"]+cost,reason="margin_breach_next_open" if pending_exit else pos["risk_exit"] if pos.get("risk_exit") else "end" if final else "expiry_buffer" if (expiry-day).days<=14 else "signal",cash_after=cash)
+                          rr.append(r);counts["closed"]+=1;counts[r["reason"]]+=1;pos=None
+                          if pending_exit:
+                              halt="margin_breach";marks.append((day,cash));break
+                          # Never immediately re-enter on an exit day.
+                          marks.append((day,cash));continue
+                  elif prev is not None and not final:
+                      expiry=choose(prev,day)
+                      if expiry is None:counts["no_contract"]+=1
+                      else:
+                          sig=lookup[(prev,expiry)][policy]
+                          if not np.isfinite(sig) or not sig:counts["no_signal"]+=1
+                          elif mode!="baseline" and (not np.isfinite(lookup[(prev,expiry)]["atr14"]) or lookup[(prev,expiry)]["atr14"]<=0):counts["missing_atr"]+=1
+                          else:
+                              bar=lookup.get((day,expiry))
+                              if bar is None:counts["no_entry_bar"]+=1
+                              else:
+                                  side=int(sig);px=float(bar.open)+side*ticks
+                                  cost=fee(px,side,day,plan)
+                                  # Margin scenario plus entry/exit charge buffer.
+                                  if cash<margin*px+cost+25:counts["unaffordable"]+=1
+                                  else:
+                                      cash-=cost
+                                      pos=dict(expiry=expiry,side=side,entry_price=px,fee=cost,index=i,day=day,atr=float(lookup[(prev,expiry)]["atr14"]),peak_move=0.,risk_exit=None)
+                                      counts["entries"]+=1
+                  if pos:
+                      bar=lookup[(day,pos["expiry"])]
+                      side=pos["side"];adverse=float(bar.low if side==1 else bar.high)
+                      eq_low=cash+side*(adverse-pos["entry_price"])
+                      worst_intraday=min(worst_intraday,eq_low)
+                      # Diagnostic only: cannot reconstruct actual intraday
+                      # margin calls or liquidation. Flag and halt after next open.
+                      if eq_low<margin*adverse:
+                          pending_exit=True;breach=True;counts["margin_breach"]+=1
+                      move=side*(float(bar.close)-pos["entry_price"])
+                      if mode!="baseline":
+                          atr=pos["atr"]
+                          pos["peak_move"]=max(pos["peak_move"],move)
+                          if move<=-atr:
+                              pos["risk_exit"]="close_sl_next_open"
+                          elif mode=="close_sl_1atr_be_2atr" and pos["peak_move"]>=2*atr:
+                              estimated_exit=float(bar.close)-side*ticks
+                              if side*(estimated_exit-pos["entry_price"])-pos["fee"]-fee(estimated_exit,-side,day,plan)<=0:
+                                  pos["risk_exit"]="close_profit_lock_next_open"
+                      eq=cash+move
+                  else:eq=cash
+                  marks.append((day,eq))
+               complete=pos is None and halt in (None,"margin_breach")
+               if complete:assert abs(cash-budget-sum(r["net"] for r in rr))<1e-6
+               month_end={str(d)[:7]:eq for d,eq in marks};mp={};prev_eq=float(budget)
+               for m in months:
+                   # A halted account is carried in cash; no further trades.
+                   eq=month_end.get(m,prev_eq);mp[m]=eq-prev_eq;prev_eq=eq
+               peak=float(budget);dd=0.
+               for d,eq in marks:peak=max(peak,eq);dd=max(dd,(peak-eq)/peak*100)
+               gp=sum(r["net"] for r in rr if r["net"]>0);gl=-sum(r["net"] for r in rr if r["net"]<0)
+               row=dict(plan=plan,mode=mode,policy=policy,budget=budget,margin=margin,ticks=ticks,positions=len(rr),wins=sum(r["net"]>0 for r in rr),losses=sum(r["net"]<0 for r in rr),net_inr=cash-budget if complete else None,ending_cash=cash if complete else None,return_pct=(cash/budget-1)*100 if complete else None,pf=gp/gl if gl else None,positive_months=sum(x>1e-8 for x in mp.values()),negative_months=sum(x< -1e-8 for x in mp.values()),zero_months=sum(abs(x)<=1e-8 for x in mp.values()),year2024_inr=sum(v for m,v in mp.items() if m.startswith("2024")),year2025_inr=sum(v for m,v in mp.items() if m.startswith("2025")),daily_dd_pct=dd,margin_breach=breach,halt=halt,accounting_complete=complete,counts=dict(counts))
+               summary.append(row);ledger.extend(rr);monthly.extend(dict(plan=plan,mode=mode,policy=policy,budget=budget,margin=margin,ticks=ticks,month=m,marked_pnl=v) for m,v in mp.items());print("GOLDPETAL_RESULT",json.dumps(row),flush=True)
+          assert len(summary)==576
+          for name,obj in (("summary",summary),("ledger",ledger),("monthly",monthly)):
+              (out/(name+".json")).write_text(json.dumps(obj,indent=2))
+          (out/"limitations.json").write_text(json.dumps(["Reuses exact MCX bhavcopy snapshot from successful run 46281361755. Same strategy rules, 1g lot, 14-calendar-day expiry buffer and 10/15/20 percent hypothetical margins. Upstox current published Basic/Plus pricing applied retrospectively, not verified account-specific 2024-2025 contract notes. Brokerage min(20 or 30 INR,0.05 percent turnover), both caps nonbinding in one-lot sample. Historical exchange charge 0.0026 percent through Sep 2024, 0.0021 percent from Oct 2024; CTT 0.01 percent sell, stamp 0.002 percent buy, SEBI 0.0001 percent, GST 18 percent on brokerage/exchange/SEBI. No income tax, account fees or temporary API promotions; rounding and other minor charges unverified.","Margin breach proxy charges assumed current auto square-off fee 75/50 plus GST, exits at next open and halts. No actual SPAN or liquidation reconstruction. No margin-shortfall penalty modeled. Actual intraday broker execution unverified. Daily adverse extreme for margin check; daily close equity drawdown.","Protection variants predefined: initial 1 ATR14 adverse close triggers exit next open; combined variant activates cost-adjusted break-even exit after favorable close excursion of 2 entry ATR. ATR14 simple mean of true range known before entry. No guaranteed stop or locked profit because execution is next open; gaps can exceed threshold. Baseline unchanged except fees and assumed auto square-off. No 2026 data or parameter optimization."],indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: goldpetal-upstox-2024-2025
+          path: goldpetal-upstox-results/
+          retention-days: 14
