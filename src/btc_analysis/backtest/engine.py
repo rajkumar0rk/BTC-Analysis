@@ -394,7 +394,7 @@ def run_backtest(config: BacktestConfig, strategy_factory: Callable[[], BaseStra
          + "not observed ticks." if config.intrabar_policy is IntrabarPolicy.COLOR else "Legacy fixed/adverse-first scenario semantics."),
         "Intrabar fills have bar-close availability timestamps, not observed tick timestamps.",
         "Adverse-first is a heuristic; two fixed paths are scenarios, not worst-case bounds.",
-        ("Optional conservative single-entry full-close fee waiver with explicit effective period; no voucher or partial-close modeling." if margin_profile is not None and margin_profile.scalp_window_seconds else "Fees use configured bps; no venue-specific rebates, offers or fee rounding."),
+        ("Optional conservative single-entry full-close fee waiver with explicit effective period and profile-specific duration; no voucher or partial-close modeling." if margin_profile is not None and margin_profile.scalp_window_seconds else "Fees use configured bps; no venue-specific rebates, offers or fee rounding."),
         "No forced terminal liquidation; open positions marked at final close.",
         ("Dated contract reference: single reviewed continuous session before expiry; no rollover, delivery or settlement." if session_reference else "Continuous perpetual reference."),
         "Drawdown sampled at modeled price events; not actual tick drawdown.",
@@ -518,12 +518,10 @@ class Simulator:
               self.cfg.costs.maker_bps if resting else self.cfg.costs.taker_bps)
         # Conservative single-entry/full-close waiver. Intrabar evidence only
         # bounds execution time, so use earliest possible entry for eligibility.
-        if (self.profile is not None and self.profile.scalp_window_seconds and opposite
+        if (self.profile is not None and opposite
                 and not self.liquidating and len(self.entries)==1 and not self.exits
                 and qty==abs(self.quantity)):
-            earliest=self.entry_earliest
-            if earliest is not None and (self.profile.scalp_effective_start<=earliest<=self.now<self.profile.scalp_effective_end
-                    and (self.now-earliest).total_seconds()<=self.profile.scalp_window_seconds):
+            if self.profile.scalp_eligible(self.entry_earliest,self.now):
                 rate=ZERO
         fee=price*qty*self.mult*rate/BPS; tax=fee*self.cfg.costs.tax_rate
         if not opposite:
