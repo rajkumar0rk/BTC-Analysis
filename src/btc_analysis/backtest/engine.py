@@ -24,7 +24,7 @@ from ..exit_controls import validate_exit_controls,validate_bracket,validate_dyn
 from ..margin import (MarginProfile, RiskBar, FundingSettlement, FundingRecord,
     LiquidationRecord, funding_payment, collateral_equity)
 
-ENGINE_VERSION = "m5-reference-1"
+ENGINE_VERSION = "m5-reference-2-color"
 ZERO = D(0)
 BPS = D(10000)
 MAX_HISTORY = 4096
@@ -288,7 +288,7 @@ def _validate(cfg, profile=None, session_reference=False):
         profile.validate(cfg)
     if cfg.costs.slippage_bps >= BPS:
         raise ValueError("slippage must be below 10000 bps")
-    if cfg.intrabar_policy not in (IntrabarPolicy.STOP_FIRST, IntrabarPolicy.BOTH_PATHS):
+    if cfg.intrabar_policy not in (IntrabarPolicy.STOP_FIRST, IntrabarPolicy.BOTH_PATHS, IntrabarPolicy.COLOR):
         raise ValueError("tick sequence not supported by candle simulator")
     if (not dated and cfg.calendar_id != "crypto-24x7") or (dated and not cfg.calendar_id.startswith("reviewed-session:")) or cfg.allow_data_gaps:
         raise ValueError("M3 requires gap-free continuous UTC data")
@@ -349,7 +349,8 @@ def run_backtest(config: BacktestConfig, strategy_factory: Callable[[], BaseStra
         raise ValueError("trusted adapter must attest a linear contract")
     if dataset_manifest_sha256 != execution.manifest_sha256:
         raise ValueError("source manifest does not match pinned configuration")
-    paths = ("O-H-L-C","O-L-H-C") if config.intrabar_policy is IntrabarPolicy.BOTH_PATHS else ("adverse-first",)
+    paths = (("O-H-L-C","O-L-H-C") if config.intrabar_policy is IntrabarPolicy.BOTH_PATHS else
+             ("color",) if config.intrabar_policy is IntrabarPolicy.COLOR else ("adverse-first",))
     out = []
     used = []
     with localcontext() as ctx:
@@ -386,6 +387,10 @@ def run_backtest(config: BacktestConfig, strategy_factory: Callable[[], BaseStra
         ("Funding excluded." if not config.costs.include_funding else
          "Funding supplied as explicit settlement events, applied before opening orders at each boundary."),
         "OHLC paths are assumptions; limit touch assumes full fill, no volume or queue modeling.",
+        ("Color: bullish OLHC, bearish OHLC, doji nearer extreme (tie low); "
+         "paired trade/mark linear segments, mark-triggered reduce-only stop markets, "
+         "liquidation checked at modeled events and vertices, not exact crossing times; "
+         "not observed ticks." if config.intrabar_policy is IntrabarPolicy.COLOR else "Legacy fixed/adverse-first scenario semantics."),
         "Intrabar fills have bar-close availability timestamps, not observed tick timestamps.",
         "Adverse-first is a heuristic; two fixed paths are scenarios, not worst-case bounds.",
         ("Optional conservative single-entry full-close fee waiver with explicit effective period; no voucher or partial-close modeling." if margin_profile is not None and margin_profile.scalp_window_seconds else "Fees use configured bps; no venue-specific rebates, offers or fee rounding."),
@@ -406,6 +411,7 @@ class Simulator:
         self.now=cfg.start_utc; self.mark=None
         self.balance=cfg.initial_equity; self.quantity=ZERO
         self.lots=deque(); self.entries=[]; self.exits=[]; self.trade_gross=ZERO
+        self.entry_earliest=None
         self.position_mfe=ZERO;self.position_mae=ZERO
         self.gross=ZERO; self.fees=ZERO; self.taxes=ZERO
         self.profile=profile;self.risk_stream=risk_stream;self.risk_digest=sha256()
@@ -514,9 +520,8 @@ class Simulator:
         if (self.profile is not None and self.profile.scalp_window_seconds and opposite
                 and not self.liquidating and len(self.entries)==1 and not self.exits
                 and qty==abs(self.quantity)):
-            entry=self.entries[0]
-            earliest=entry.event_utc-timedelta(seconds=self.cfg.execution_timeframe.seconds)
-            if (self.profile.scalp_effective_start<=earliest<=self.now<self.profile.scalp_effective_end
+            earliest=self.entry_earliest
+            if earliest is not None and (self.profile.scalp_effective_start<=earliest<=self.now<self.profile.scalp_effective_end
                     and (self.now-earliest).total_seconds()<=self.profile.scalp_window_seconds):
                 rate=ZERO
         fee=price*qty*self.mult*rate/BPS; tax=fee*self.cfg.costs.tax_rate
@@ -553,6 +558,8 @@ class Simulator:
         del self.pending[i]
         f=Fill(f"fill-{len(self.fills)+1}",i,o.instrument,self.now,o.side,qty,price,fee,tax,
                self.cfg.account_currency,o.reason)
+        if not opposite and not self.entries:
+            self.entry_earliest=bar.open_utc
         self.fills.append(f)
         self.evidence.append(ExecutionEvidence(f.fill_id,bar.open_utc,bar.close_utc,phase,ref,path))
         self.log(i,"filled","reduce_only_clipped" if qty!=o.quantity else "modeled_full_fill")
@@ -580,6 +587,7 @@ class Simulator:
                 self.entries[0].reason,self.exits[-1].reason,self.trade_gross,fees,taxes,self.trade_funding,
                 self.trade_gross-fees-taxes-self.trade_funding,self.cfg.account_currency))
             self.entries=[];self.exits=[];self.trade_gross=ZERO;self.trade_funding=ZERO;self.iso_adjustment=ZERO
+            self.entry_earliest=None
             # Prevent stale protection orders from reopening or affecting a later trade.
             for key,other in list(self.pending.items()):
                 if other.intent.reduce_only:
@@ -618,7 +626,7 @@ class Simulator:
         # At the entry open, adverse execution slippage may already place
         # the raw trade reference beyond the stop. Check stop first.
         p=self.pending[stop_key]
-        if self.stop_hit(p.intent,ref):
+        if self.stop_hit(p.intent,self.stop_reference(p.intent,ref)):
             self._fill(p,ref,phase,bar,path)
         elif target_key in self.pending and self.limit_hit(self.pending[target_key].intent,ref):
             self._fill(self.pending[target_key],ref,phase,bar,path,limit=True)
@@ -744,6 +752,13 @@ class Simulator:
     def limit_hit(o,p):
         return p<=o.limit_price if o.side is Side.BUY else p>=o.limit_price
 
+    def mark_stop(self,order):
+        return (self.path=="color" and self.profile is not None and
+                order.reduce_only and order.order_type is OrderType.STOP_MARKET)
+
+    def stop_reference(self,order,trade):
+        return self.risk_mark if self.mark_stop(order) else trade
+
     def _point(self,price,phase,bar,path,*,at_open=False):
         # Stop orders (including reduce-only protective orders) precede other
         # simultaneous hits. FIFO within priority. No strategy callbacks mid-bar.
@@ -756,7 +771,7 @@ class Simulator:
             if o.order_type is OrderType.MARKET:
                 if at_open:self._fill(p,price,phase,bar,path)
             elif o.order_type is OrderType.STOP_MARKET:
-                if self.stop_hit(o,price):self._fill(p,price,phase,bar,path)
+                if self.stop_hit(o,self.stop_reference(o,price)):self._fill(p,price,phase,bar,path)
             elif o.order_type is OrderType.STOP_LIMIT:
                 if not p.triggered and self.stop_hit(o,price):
                     p.triggered=True
@@ -767,7 +782,7 @@ class Simulator:
                     self._fill(p,price,phase,bar,path,limit=True,resting=not at_open)
             elif self.limit_hit(o,price):
                 self._fill(p,price,phase,bar,path,limit=True,resting=not at_open)
-        self.ratchet_protection(price)
+        self.ratchet_protection(self.risk_mark if self.path=="color" and self.profile is not None else price)
         self.sample(price)
 
     def _segment(self,a,b,idx,bar,path):
@@ -793,8 +808,51 @@ class Simulator:
             self._point(nxt,phase,bar,path);current=nxt
         if current!=b:self._point(b,phase,bar,path)
 
+    @staticmethod
+    def color_path(bar):
+        low_first=(bar.close>bar.open or
+                   (bar.close==bar.open and bar.open-bar.low<=bar.high-bar.open))
+        return "O-L-H-C" if low_first else "O-H-L-C"
+
+    def _color_risk_segment(self,a,b,m0,m1,idx,bar,path):
+        # Paired linear scenario, not exchange tick evidence. Move both
+        # prices together; compare crossings by fraction of the remaining leg.
+        phase=f"intrabar_segment_{idx}"
+        self.now=bar.close_utc
+        while a!=b or m0!=m1:
+            candidates=[]
+            for p in self.pending.values():
+                o=p.intent
+                mark=self.mark_stop(o)
+                if o.order_type is OrderType.STOP_MARKET or (
+                        o.order_type is OrderType.STOP_LIMIT and not p.triggered):
+                    level=o.stop_price
+                elif o.order_type in (OrderType.LIMIT,OrderType.STOP_LIMIT):
+                    level=o.limit_price
+                else:
+                    continue
+                x,y=(m0,m1) if mark else (a,b)
+                if (x<level<=y if y>x else y<=level<x):
+                    candidates.append(((level-x)/(y-x),mark,level))
+            fraction=min((item[0] for item in candidates),default=D(1))
+            trade=a+(b-a)*fraction
+            mark=m0+(m1-m0)*fraction
+            for f,is_mark,level in candidates:
+                if f==fraction:
+                    if is_mark:mark=level
+                    else:trade=level
+            self.risk_mark=mark
+            self.sample(mark)
+            self.check_liquidation(bar,phase,path,trade_ref=trade)
+            self._point(trade,phase,bar,path)
+            if fraction==1:break
+            if trade==a and mark==m0:raise ArithmeticError("color segment failed to advance")
+            a,m0=trade,mark
+
     def _execute(self,bar,risk=None):
         path=self.path
+        if path=="color":
+            path=self.color_path(bar)
         if path=="adverse-first":
             direction=self.quantity
             if direction==0:
@@ -809,6 +867,9 @@ class Simulator:
         levels=(bar.open,bar.high,bar.low,bar.close) if path=="O-H-L-C" else (bar.open,bar.low,bar.high,bar.close)
         mark_levels=None if risk is None else ((risk.mark.open,risk.mark.high,risk.mark.low,risk.mark.close) if path=="O-H-L-C" else (risk.mark.open,risk.mark.low,risk.mark.high,risk.mark.close))
         for i,(a,b) in enumerate(zip(levels,levels[1:]),1):
+            if mark_levels is not None and self.path=="color":
+                self._color_risk_segment(a,b,mark_levels[i-1],mark_levels[i],i,bar,path)
+                continue
             if mark_levels is not None:
                 # Explicit mark-first stress ordering: independent source candles
                 # cannot establish exact chronological alignment with trades.
