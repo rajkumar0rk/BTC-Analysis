@@ -1,0 +1,238 @@
+name: NIFTY cash constrained option buying 2024-2025
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/nifty-options-small-capital.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Install parquet and data tools
+        run: pip install pandas pyarrow huggingface_hub numpy
+      - name: Backtest affordable single leg options with cash constraints
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pandas as pd,numpy as np,datetime as dt,collections,json,pathlib,math,re,hashlib
+          from huggingface_hub import HfApi,hf_hub_download
+          repo="thetrademarkk/india-index-options-1m"
+          api=HfApi();revision="0f4800e43e6f96cec0794369d78eb4d3c4211ef5"
+          files=api.list_repo_files(repo,repo_type="dataset",revision=revision)
+          paths={dt.date.fromisoformat(p.split("/")[-1][:-8]):p for p in files if re.fullmatch(r"options/NIFTY/202[45]-\d\d-\d\d\.parquet",p)}
+          assert len(paths)>80,(len(paths),sorted(paths))
+          expiries=sorted(paths)
+          cutoff=dt.date(2026,1,1)
+          start=dt.date(2024,1,1)
+          def load(path):
+              p=hf_hub_download(repo,path,repo_type="dataset",revision=revision)
+              return pd.read_parquet(p)
+          def normalize(d):
+              req={"timestamp","open","high","low","close","volume"}
+              assert req<=set(d.columns),list(d.columns)
+              t=pd.to_datetime(d.timestamp,errors="raise")
+              if t.dt.tz is None:
+                  # Source declares IST. Reject ambiguous timezone rather than
+                  # silently reinterpret naive clock values.
+                  raise ValueError("Naive timestamps: inspect source timezone first")
+              d=d.assign(t=t.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None))
+              d=d[(d.t>=pd.Timestamp(start))&(d.t<pd.Timestamp(cutoff))].copy()
+              d["minute"]=d.t.astype("int64")//60_000_000_000
+              assert (d.t.dt.second==0).all()
+              for c in ("open","high","low","close","volume"):
+                  d[c]=pd.to_numeric(d[c],errors="raise")
+              return d
+          spot=normalize(load("index/NIFTY.parquet"))
+          assert not spot.t.duplicated().any()
+          spot=spot.set_index("minute",drop=False).sort_index()
+          def minute(day,hh,mm):
+              return int(pd.Timestamp(dt.datetime.combine(day,dt.time(hh,mm))).value//60_000_000_000)
+          days=sorted(set(spot.t.dt.date))
+          expected={};missing_expiry=[];gaps=[];special=[]
+          for d in days:
+              if d.weekday()>=5:
+                  special.append(str(d));continue
+              lo,hi=minute(d,9,15),minute(d,15,29)
+              n=int(spot.index.isin(range(lo,hi+1)).sum())
+              if n!=375:
+                  gaps.append(dict(day=str(d),minutes=n));continue
+              expiry=next((x for x in expiries if x>=d),None)
+              if expiry is None or (expiry-d).days>7:
+                  missing_expiry.append(str(d));continue
+              expected.setdefault(expiry,[]).append(d)
+          assert sum(map(len,expected.values()))>350,(len(days),gaps,missing_expiry)
+          print("DATASET",json.dumps(dict(revision=revision,expiry_files=len(expiries),spot_days=len(days),normal_sessions=sum(map(len,expected.values())),gaps=gaps,special_sessions=special,missing_near_expiry=missing_expiry)),flush=True)
+          # Historical weekly / monthly near-expiry lot schedule, 2024-2025.
+          def lot(expiry):
+              if expiry<=dt.date(2024,4,25):return 50
+              if expiry<dt.date(2025,1,2) or expiry==dt.date(2025,1,30):return 25
+              return 75
+          def fee(price,qty,side,day):
+              turnover=price*qty
+              exch=.0005 if day<dt.date(2024,4,1) else .000495 if day<dt.date(2024,10,1) else .0003503
+              stt=(.000625 if day<dt.date(2024,10,1) else .001) if side==-1 else 0
+              brokerage=20.;exchange=turnover*exch;ipft=turnover*.000005;sebi=turnover*.000001
+              gst=.18*(brokerage+exchange+ipft+sebi)
+              return brokerage+exchange+ipft+sebi+gst+turnover*(stt+(.00003 if side==1 else 0))
+          configs=[(budget,gate,slip) for budget in (1000,2000,5000,10000) for gate in ("call","put","opening_momentum","opening_reversal") for slip in (0.,.005,.01)]
+          states={key:dict(cash=float(key[0]),busy=-1,counts=collections.Counter(),trades=[],halt=False) for key in configs}
+          coverage=[];duplicate_audit=[]
+          reserve=25. # reserve for brokerage on a near-zero-value exit
+          last_day=None
+          for expiry,dd in sorted(expected.items()):
+              raw=normalize(load(paths[expiry]))
+              assert {"strike","option_type","expiry"}<=set(raw.columns),list(raw.columns)
+              raw["kind"]=raw.option_type.astype(str).str.upper().replace({"CALL":"CE","PUT":"PE","C":"CE","P":"PE"})
+              assert set(raw.kind.unique())<={"CE","PE"},set(raw.kind.unique())
+              raw["strike"]=pd.to_numeric(raw.strike,errors="raise")
+              # Identical OHLCV duplicates are safe to collapse; conflicting
+              # observations must never be resolved by choosing a favorable fill.
+              keys=["minute","kind","strike"]
+              payload=["open","high","low","close","volume"]
+              original_len=len(raw)
+              raw=raw.drop_duplicates(subset=keys+payload).copy()
+              exact_duplicates=original_len-len(raw)
+              conflict=raw.loc[raw.duplicated(keys,keep=False),keys].drop_duplicates()
+              # Remove ambiguous minutes, not entire future-discovered contract
+              # sessions, so a later bad candle cannot suppress an earlier signal.
+              # A missing minute is unavailable for entry/exit; the preexisting
+              # liquidity rules and persistent exit fallback handle missing data.
+              conflict_count=len(conflict)
+              if conflict_count:
+                  raw=raw.merge(conflict.assign(ambiguous=True),on=keys,how="left")
+                  raw=raw[raw.ambiguous.isna()].drop(columns="ambiguous")
+              assert not raw.duplicated(keys).any()
+              diag_dup=dict(expiry=str(expiry),original_rows=original_len,identical_duplicates_removed=exact_duplicates,conflicting_minutes_removed=conflict_count,remaining_rows=len(raw))
+              duplicate_audit.append(diag_dup)
+              print("DUPLICATE_AUDIT",json.dumps(diag_dup),flush=True)
+              raw=raw[(raw.t.dt.date<=expiry)&(raw.t.dt.time>=dt.time(9,15))&(raw.t.dt.time<=dt.time(15,29))]
+              books={}
+              for key,g in raw.groupby(["kind","strike"]):
+                  valid=g[(g.volume>0)&(g.open>0)&(g.close>0)&(g.high>=g[["open","close"]].max(axis=1))&(g.low<=g[["open","close"]].min(axis=1))&(g.low>=0)].sort_values("minute")
+                  if len(valid):
+                      books[(key[0],float(key[1]))]=(valid.minute.to_numpy(),valid.open.to_numpy(),valid.close.to_numpy())
+              def first(key,lo,hi):
+                  b=books.get(key)
+                  if b is None:return None
+                  i=np.searchsorted(b[0],lo)
+                  if i>=len(b[0]) or b[0][i]>hi:return None
+                  return int(b[0][i]),float(b[1][i])
+              def last(key,t):
+                  b=books.get(key)
+                  if b is None:return None
+                  i=np.searchsorted(b[0],t,side="right")-1
+                  if i<0 or b[0][i]<t-4:return None
+                  return float(b[2][i])
+              exp_end=minute(expiry,15,29)
+              for d in sorted(dd):
+                  assert last_day is None or d>last_day
+                  last_day=d
+                  t=minute(d,9,30);target=minute(d,15,0);close=minute(d,15,29)
+                  f=float(spot.loc[t-1,"close"]);op=float(spot.loc[minute(d,9,15),"open"])
+                  assert f>0 and op>0
+                  qty=lot(expiry)
+                  atm=50*math.floor(f/50+.5)
+                  # Only known prior completed positive-volume candle closes.
+                  candidates={}
+                  for kind in ("CE","PE"):
+                      cc=[]
+                      for k in books:
+                          if k[0]!=kind:continue
+                          strike=k[1]
+                          if kind=="CE" and strike<atm:continue
+                          if kind=="PE" and strike>atm:continue
+                          px=last(k,t-1)
+                          if px is not None:cc.append((abs(strike-atm),strike,px,k))
+                      candidates[kind]=sorted(cc)
+                  coverage.append(dict(day=str(d),expiry=str(expiry),lot=qty,atm=atm,spot=f,opening_return=f/op-1,call_candidates=len(candidates["CE"]),put_candidates=len(candidates["PE"])))
+                  for key,st in states.items():
+                      budget,gate,slip=key
+                      counts=st["counts"]
+                      if st["halt"]:counts["unresolved_halt"]+=1;continue
+                      if t<=st["busy"]:counts["overlap_skip"]+=1;continue
+                      if gate=="call":kind="CE"
+                      elif gate=="put":kind="PE"
+                      elif f==op:counts["flat_opening"]+=1;continue
+                      elif gate=="opening_momentum":kind="CE" if f>op else "PE"
+                      else:kind="PE" if f>op else "CE"
+                      # No top-up or borrowing. One lot only. Limit per-position
+                      # spend to the original budget even after profits accrue.
+                      avail=min(float(budget),st["cash"])-reserve
+                      if avail<=fee(0,qty,1,d):counts["insufficient_cash"]+=1;continue
+                      # Affordability evaluated before any future fill lookup.
+                      # Pick nearest ATM/OTM affordable strike, not cheapest or
+                      # subsequently best performing contract.
+                      chosen=next((q for q in candidates[kind] if q[2]*(1+slip)*qty+fee(q[2]*(1+slip),qty,1,d)<=avail),None)
+                      if chosen is None:counts["no_affordable_contract"]+=1;continue
+                      dist,strike,pre,contract=chosen
+                      # Fixed buy limit derived only from budget. Candle-open
+                      # proxy must meet limit after adverse slippage and fees.
+                      book=books[contract];i=int(np.searchsorted(book[0],t))
+                      fill=None
+                      while i<len(book[0]) and book[0][i]<=t+9:
+                          px=float(book[1][i])*(1+slip)
+                          debit=px*qty+fee(px,qty,1,d)
+                          if debit<=avail:
+                              fill=(int(book[0][i]),px,debit);break
+                          i+=1
+                      if fill is None:counts["entry_limit_not_filled"]+=1;continue
+                      ft,px,debit=fill
+                      assert ft>=t and debit+reserve<=st["cash"]+1e-7 and debit+reserve<=budget+1e-7
+                      st["cash"]-=debit
+                      # Exit instruction at 15:00. Keep the position open if
+                      # no positive-volume fill; settle only at expiry fallback.
+                      ex=first(contract,target,exp_end)
+                      settle=False
+                      if ex is not None:
+                          xt,rawpx=ex;outpx=rawpx*(1-slip)
+                          ed=pd.Timestamp(xt*60_000_000_000).date()
+                          cost=fee(outpx,qty,-1,ed)
+                      elif exp_end in spot.index:
+                          xt=exp_end+1;settle=True
+                          und=float(spot.loc[exp_end,"close"])
+                          outpx=max(0.,und-strike) if kind=="CE" else max(0.,strike-und)
+                          cost=outpx*qty*.00125
+                      else:
+                          st["halt"]=True;counts["unresolved"]+=1;st["busy"]=exp_end+1
+                          st["unresolved"]=dict(day=str(d),entry=ft,price=px,qty=qty,debit=debit)
+                          continue
+                      assert xt>ft
+                      gross=(outpx-px)*qty
+                      fees=fee(px,qty,1,d)+cost
+                      net=gross-fees
+                      st["cash"]+=outpx*qty-cost
+                      assert st["cash"]>=-1e-7,(key,d,st["cash"])
+                      st["busy"]=xt;counts["closed"]+=1
+                      st["trades"].append(dict(budget=budget,gate=gate,slippage=slip,day=str(d),expiry=str(expiry),kind=kind,strike=strike,atm=atm,qty=qty,preentry_price=pre,entry=ft,entry_price=px,exit=xt,exit_price=outpx,entry_debit=debit,settlement_proxy=settle,overnight=xt>close,gross=gross,fees=fees,net=net,cash_after=st["cash"]))
+              print("EXPIRY",str(expiry),"days",len(dd),"contracts",len(books),flush=True)
+          assert len(coverage)==485
+          out=pathlib.Path("nifty-small-capital-results");out.mkdir()
+          summary=[];ledger=[];monthly=[]
+          months=[f"{y}-{m:02d}" for y in (2024,2025) for m in range(1,13)]
+          for key,st in states.items():
+              budget,gate,slip=key;rr=st["trades"];counts=st["counts"]
+              assert sum(counts.values())==len(coverage)
+              pnl={m:0. for m in months};eq=peak=float(budget);dd=0.;dd_pct=0.
+              for r in rr:
+                  m=pd.Timestamp(r["exit"]*60_000_000_000).strftime("%Y-%m");assert m in pnl
+                  pnl[m]+=r["net"];eq+=r["net"];peak=max(peak,eq);dd=max(dd,peak-eq);dd_pct=max(dd_pct,(peak-eq)/peak*100)
+                  assert abs(eq-r["cash_after"])<1e-5
+              if not st["halt"]:assert abs(eq-st["cash"])<1e-5
+              gp=sum(r["net"] for r in rr if r["net"]>0);gl=-sum(r["net"] for r in rr if r["net"]<0)
+              row=dict(budget=budget,gate=gate,slippage=slip,positions=len(rr),wins=sum(r["net"]>0 for r in rr),losses=sum(r["net"]<0 for r in rr),gross_inr=sum(r["gross"] for r in rr),fees_inr=sum(r["fees"] for r in rr),net_inr=sum(pnl.values()),ending_cash=st["cash"],return_pct=sum(pnl.values())/budget*100 if not st["halt"] else None,pf=gp/gl if gl else None,positive_months=sum(x>1e-8 for x in pnl.values()),negative_months=sum(x< -1e-8 for x in pnl.values()),zero_months=sum(abs(x)<=1e-8 for x in pnl.values()),year2024_inr=sum(x for m,x in pnl.items() if m.startswith("2024")),year2025_inr=sum(x for m,x in pnl.items() if m.startswith("2025")),closed_pnl_dd_inr=dd,closed_pnl_dd_pct=dd_pct,overnight_positions=sum(r["overnight"] for r in rr),settlement_proxy_positions=sum(r["settlement_proxy"] for r in rr),max_entry_debit=max((r["entry_debit"] for r in rr),default=0),min_cash_after_close=min((r["cash_after"] for r in rr),default=budget),accounting_complete=not st["halt"],counts=dict(counts))
+              summary.append(row);ledger.extend(rr);print("SMALL_CAPITAL_RESULT",json.dumps(row),flush=True)
+              monthly.extend(dict(budget=budget,gate=gate,slippage=slip,month=m,net_inr=x) for m,x in pnl.items())
+          assert len(summary)==48
+          for name,obj in (("summary",summary),("monthly",monthly),("ledger",ledger),("coverage",coverage),("duplicate_audit",duplicate_audit),("unresolved",[dict(config=list(k),position=v["unresolved"]) for k,v in states.items() if v["halt"]])):
+              (out/(name+".json")).write_text(json.dumps(obj,indent=2))
+          (out/"limitations.json").write_text(json.dumps(["Same pinned 2024-2025 public third-party NIFTY data and historical lot/charge assumptions as baseline, 485 complete eligible sessions, missing/special days excluded, contract master and actual charges unverified.","Independent chronological accounts with initial cash 1000/2000/5000/10000 INR, one historical lot per position, spend capped at original capital or available cash, whichever lower, INR25 reserve for exit brokerage. No borrowing/top-ups, no overlapping positions, no scaling of quantity. Entry conditional on affordable prior close and subsequent positive-volume candle open at or below all-in budget limit after slippage; not a guaranteed limit order fill.","Four fixed hypotheses: always call, always put, opening 15m momentum, opening reversal; select nearest affordable ATM/OTM strike using completed prior candles only. 09:30 signal, ten-minute entry window, 15:00 exit instruction, persistent delayed exit until expiry, settlement proxy, no SL or target optimization. No proof of trading edge.","0/0.5/1% adverse premium slippage per leg; historical candle fills, not quotes or order book. One-lot volume, broker-specific buying power/settlement availability and official expiry settlement not verified. Cash reuse assumes proceeds available by next nonoverlapping signal; intraday unrealized drawdown not modeled. Reused historical research period, not independent validation."],indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nifty-options-small-capital-2024-2025
+          path: nifty-small-capital-results/
+          retention-days: 14
