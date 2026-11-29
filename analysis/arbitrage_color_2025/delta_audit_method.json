@@ -1,0 +1,7 @@
+{
+  "funding": "prior hour observed rate divided by 100; before 2025-09-08 12:00 UTC minute pro-rata /480, after 8h snapshots, mark notional proxy; entry/exit minute funding excluded and boundary uncertainty counted, not actual cash flow",
+  "margin": "mark full entry/exit minute bounds, standalone isolated 0.25% MMR assumed; no wallet, fees on liquidation, funding impact or verified historical tier profile; counts potential breaches not confirmed liquidation",
+  "maker": "assumed, no queue or actual fills",
+  "scalper": "none as baseline, 15m and documented Oct10 announcement 30m scenarios are assumptions, not actual historical eligibility",
+  "selection": "only 100/0 and 100/25 fixed prior candidates; 2025 is not OOS"
+}
