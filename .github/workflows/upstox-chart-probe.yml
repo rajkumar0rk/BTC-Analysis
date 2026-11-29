@@ -112,6 +112,7 @@ jobs:
               print("CHART_PROBE",json.dumps(result),flush=True)
               return None
           # Exact supplied query, no account token, no cookies, no access-control workaround.
+          working_stamp=original
           first=probe("exact_user_request","I60",original,500)
           # Check instrument identity against current publicly available MCX master.
           try:
@@ -127,20 +128,26 @@ jobs:
               # the previous Friday, not an access-control workaround.
               time.sleep(1)
               friday=int(dt.datetime(2026,11,27,23,59,59,tzinfo=ist).timestamp()*1000)
+              working_stamp=friday
               first=probe("previous_trading_day_I60","I60",friday,20)
               if first is None:raise SystemExit("No verified candles on either date; inspect response shape")
 
           time.sleep(1)
-          mins=probe("minute_interval_sample","I1",original,500)
-          if mins is None:raise SystemExit("Minute interval not verified; stop")
-          time.sleep(1)
-          earlier=int(min(mins).timestamp()*1000)-1
-          prev=probe("previous_page","I1",earlier,500)
-          print("PAGE_CHECK",json.dumps(dict(previous_page_verified=bool(prev),strictly_older=bool(prev and max(prev)<min(mins)),overlap=len(set(prev or [])&set(mins)))),flush=True)
+          mins=probe("minute_interval_sample","I1",working_stamp,500)
+          if mins:
+              time.sleep(1)
+              earlier=int(min(mins).timestamp()*1000)-1
+              prev=probe("previous_page","I1",earlier,500)
+              print("PAGE_CHECK",json.dumps(dict(previous_page_verified=bool(prev),strictly_older=bool(prev and max(prev)<min(mins)),overlap=len(set(prev or [])&set(mins)))),flush=True)
+          else:
+              print("PAGE_CHECK",json.dumps(dict(previous_page_verified=False,reason="minute_sample_empty")),flush=True)
           # Same instrument key at past dates, NOT proof of expired contract identity.
+          historic={}
           for y in (2025,2024):
               time.sleep(1)
               stamp=int(dt.datetime(y,12,30,23,59,59,tzinfo=ist).timestamp()*1000)
-              probe("historical_year_"+str(y),"I1",stamp,20)
-          print("CHART_DONE",json.dumps(dict(raw_data_published=False,expired_contract_identity_verified=False,full_download=False)),flush=True)
+              rows=probe("historical_year_"+str(y),"I1",stamp,20)
+              historic[y]=bool(rows and all(t.year==y for t in rows))
+          print("CHART_DONE",json.dumps(dict(active_minute_rows=len(mins or []),historical_year_samples=historic,raw_data_published=False,expired_contract_identity_verified=False,full_download=False)),flush=True)
+          if not mins:raise SystemExit("Active minute candles not verified")
           PY
