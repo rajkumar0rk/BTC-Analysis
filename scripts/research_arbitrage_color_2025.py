@@ -117,8 +117,73 @@ def delta_only(B,D):
     pd.DataFrame(monthly).to_csv(OUT/'delta_only_monthly.csv',index=False)
     print('Delta-only research complete',len(rows),flush=True)
 
+
+def audit_delta(B,D):
+    # Fixed prior winner and original rules; no new threshold selection.
+    base=ROOT.parent/'institutional/history'
+    def native(kind,step,cols):
+        frames=[pd.read_csv(base/kind/(m+'.csv.gz'),usecols=['time']+cols) for m in MONTHS]
+        df=pd.concat(frames,ignore_index=True)
+        if not np.array_equal(df.time.to_numpy(),np.arange(START,END,step)): raise ValueError(kind+' alignment')
+        if not np.isfinite(df[cols].to_numpy(float)).all():raise ValueError(kind+' invalid')
+        return df
+    mark=native('mark_1m',60,['open','high','low','close'])
+    fr=native('funding_1h',3600,['close']).close.to_numpy(float)/100
+    mn=len(mark)
+    # Prior completed hourly rate, not a confirmed settlement. Use mark open as notional proxy.
+    prev=np.repeat(np.r_[np.nan,fr[:-1]],60)
+    ts=START+np.arange(mn)*60
+    switch=int(pd.Timestamp('2025-09-08T12:00:00Z').timestamp())
+    weight=np.where(ts<switch,1/480,(ts%28800==0).astype(float))
+    funding=prev*mark.open.to_numpy()*QTY*weight
+    funding[weight==0]=0
+    hi=mark.high.to_numpy();lo=mark.low.to_numpy()
+    data=[]; ledgers=[]
+    for en,ex in [(100,0),(100,25)]:
+      for model in ['color_proxy','confirmed_close_next_open']:
+        if model=='color_proxy':
+            a,b,s,forced=trades(B-D,en,ex).T
+        else:
+            aa,bb,s,forced=trades(B[3::4]-D[3::4],en,ex).T
+            a=4*(aa+1); b=np.minimum(4*(bb+1),len(D)-1)
+        # Mark highs/lows of entry and exit minutes are included as conservative bounds;
+        # possible breach is not a confirmed liquidation event.
+        gross=s*(D[b]-D[a])*QTY
+        adverse=np.array([max(0, D[i]-lo[i//4:j//4+1].min() if k==1 else hi[i//4:j//4+1].max()-D[i]) for i,j,k in zip(a,b,s)])
+        worstmark=np.where(s==1,D[a]-adverse,D[a]+adverse)
+        # Funding interior minute boundaries; entry/exit at boundaries uncertain.
+        fund=np.array([-k*np.sum(funding[i//4+1:j//4]) for i,j,k in zip(a,b,s)])
+        # Separate boundary exposure count (not included in cash flow approximation).
+        ambiguous=np.array([int(weight[i//4]>0)+int(weight[j//4]>0 and j//4!=i//4) for i,j in zip(a,b)])
+        secs=((b//4)-(a//4))*60+((b%4)-(a%4))*20
+        for i,j,k,g,f,adv,amb in zip(a,b,s,gross,fund,adverse,ambiguous):
+            ledgers.append(dict(model=model,entry=en,exit=ex,entry_minute=START+int(i//4)*60,exit_minute=START+int(j//4)*60,direction=int(k),entry_price=D[i],exit_price=D[j],gross_usd=g,funding_proxy_usd=f,max_adverse_mark_points_bound=adv,funding_boundary_uncertainties=amb))
+        for mode,rate in [('maker',.0002),('taker',.0005)]:
+          for offer in ['none','15m_all_year_assumption','30m_after_oct10_assumption']:
+            cutoff=int(pd.Timestamp('2025-10-10T00:00:00Z').timestamp())
+            duration=np.where(START+(a//4)*60>=cutoff,1800,900) if offer=='30m_after_oct10_assumption' else 900
+            waiver=(offer!='none')&(secs<duration)
+            fee=1.18*rate*(D[a]+D[b]*(~waiver))*QTY
+            for slip in [0,10,50,100]:
+              net=gross-fee-slip*QTY
+              adj=net+fund
+              eq=np.r_[0,np.cumsum(net)]
+              month=pd.to_datetime(START+(b//4)*60,unit='s',utc=True).strftime('%Y-%m')
+              monthly=pd.Series(net,index=month).groupby(level=0).sum().reindex(MONTHS,fill_value=0)
+              row=dict(model=model,entry=en,exit=ex,fee_mode=mode,offer=offer,slippage_points=slip,trades=len(a),net_before_funding_usd=net.sum(),funding_proxy_usd=fund.sum(),net_after_funding_proxy_usd=adj.sum(),funding_missing_trades=int(np.isnan(fund).sum()),funding_boundary_uncertainties=int(ambiguous.sum()),profitable_months=int((monthly>0).sum()),closed_dd_usd=(np.maximum.accumulate(eq)-eq).max(),max_single_trade_adverse_mark_usd=adverse.max()*QTY)
+              for lev in [5,10,20,25,50,100]:
+                # Standalone isolated margin, fixed 0.25% maintenance stress, excludes liquidation fees/funding and wallet constraints.
+                equity=D[a]*QTY/lev-adverse*QTY-1.18*rate*D[a]*QTY
+                row[f'possible_breach_{lev}x']=int((equity<=worstmark*QTY*.0025).sum())
+                row[f'max_initial_margin_{lev}x']=float((D[a]*QTY/lev+1.18*rate*D[a]*QTY).max())
+              data.append(row)
+    pd.DataFrame(data).to_csv(OUT/'delta_audit_summary.csv',index=False)
+    pd.DataFrame(ledgers).to_csv(OUT/'delta_audit_ledger.csv',index=False)
+    (OUT/'delta_audit_method.json').write_text(json.dumps({'funding':'prior hour observed rate divided by 100; before 2025-09-08 12:00 UTC minute pro-rata /480, after 8h snapshots, mark notional proxy; entry/exit minute funding excluded and boundary uncertainty counted, not actual cash flow','margin':'mark full entry/exit minute bounds, standalone isolated 0.25% MMR assumed; no wallet, fees on liquidation, funding impact or verified historical tier profile; counts potential breaches not confirmed liquidation','maker':'assumed, no queue or actual fills','scalper':'none as baseline, 15m and documented Oct10 announcement 30m scenarios are assumptions, not actual historical eligibility','selection':'only 100/0 and 100/25 fixed prior candidates; 2025 is not OOS'},indent=2))
+    print('Delta audit complete',len(data),flush=True)
+
 def main():
-    B,D=load(); delta_only(B,D); sp=B-D; rows=[]; monthly=[]
+    B,D=load(); audit_delta(B,D); delta_only(B,D); sp=B-D; rows=[]; monthly=[]
     # Both markets use independent color paths with synthetic shared vertices at 0/20/40/60 sec.
     # Entry is detected/fills at a synthetic vertex, not proof of simultaneous quotes.
     for en in [100,200,300,400,500,750,1000]:
