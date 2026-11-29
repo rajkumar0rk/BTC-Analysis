@@ -1,0 +1,25 @@
+name: VWAP filter 2025 research
+on:
+  push:
+    branches: [research/vwap-filter-202511]
+  pull_request:
+    branches: [main]
+    paths: [scripts/research_vwap_filter_2025.py, .github/workflows/research-vwap-filter-2025.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  grid:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas
+      - run: python scripts/research_vwap_filter_2025.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vwap-filter-2025
+          path: analysis/vwap_filter_2025/
