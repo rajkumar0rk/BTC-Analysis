@@ -1,0 +1,100 @@
+name: Gold Petal historical instrument identity and coverage gate
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/goldpetal-history-identity.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  identity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: goldpetal-daily-2024-2025
+          run-id: 46281361755
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Resolve actual dated contracts and check historical availability
+        env:
+          UPSTOX_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os,csv,datetime as dt,json,urllib.request,urllib.parse,urllib.error,time,re,math,gzip
+          ist=dt.timezone(dt.timedelta(hours=5,minutes=30))
+          token=os.environ.get("UPSTOX_TOKEN")
+          assert token,"Missing configured analytics token"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(url,params=None,auth=False):
+              if params:url+="?"+urllib.parse.urlencode(params)
+              headers={"Accept":"application/json","Content-Type":"application/json","User-Agent":"upstox-history-research/1.0"}
+              if auth:
+                  assert url.startswith("https://api.upstox.com/")
+                  headers["Authorization"]="Bearer "+token
+              try:
+                  with opener.open(urllib.request.Request(url,headers=headers),timeout=20) as r:
+                      body=r.read(20_000_001)
+                      assert len(body)<=20_000_000
+                      return r.status,json.loads(gzip.decompress(body) if body[:2]==b"\x1f\x8b" else body)
+              except urllib.error.HTTPError as e:return e.code,{}
+              except Exception:return 0,{}
+          with open("prior/contract_bars.csv") as f:rows=list(csv.DictReader(f))
+          # Include all contracts traded in 2024-25, even if expiry was in 2026.
+          rows=[r for r in rows if r["day"][:4] in ("2024","2025")]
+          expiries=sorted(set(r["expiry"] for r in rows))
+          print("REQUIRED_CONTRACTS",json.dumps(dict(count=len(expiries),years=[2024,2025])),flush=True)
+          # Only use exact symbol, segment, contract type and expiry matches.
+          def expiry_date(x):
+              try:
+                  if isinstance(x,(int,float)) or str(x).isdigit():
+                      n=float(x);return dt.datetime.fromtimestamp(n/(1000 if n>1e11 else 1),ist).date().isoformat()
+                  return dt.date.fromisoformat(str(x)[:10]).isoformat()
+              except Exception:return ""
+          def matches(records,expiry):
+              return {x["instrument_key"] for x in records if isinstance(x,dict) and x.get("segment")=="MCX_FO" and x.get("instrument_type")=="FUT" and str(x.get("underlying_symbol","")).upper()=="GOLDPETAL" and expiry_date(x.get("expiry"))==expiry and re.fullmatch(r"MCX_FO\|\d+",str(x.get("instrument_key","")))}
+          base="https://api.upstox.com/v2/instruments/search"
+          chart="https://service.upstox.com/chart/open/v3/candles"
+          resolved=0;sample_pass=0;failures=0
+          # Known active symbol is a positive control for the documented search.
+          status,j=get(base,dict(query="GOLDPETAL",exchanges="MCX",segments="FO",instrument_types="FUT",records=30),auth=True)
+          print("SEARCH_CONTROL",json.dumps(dict(status=status,records=len(j.get("data",[])) if isinstance(j.get("data"),list) else 0)),flush=True)
+          if status in (401,403,429):raise SystemExit("Search access denied or rate limited; stop")
+          for expiry in expiries:
+              time.sleep(1)
+              status,j=get(base,dict(query="GOLDPETAL",exchanges="MCX",segments="FO",instrument_types="FUT",expiry=expiry,records=30),auth=True)
+              if status in (401,403,429):raise SystemExit("Search access denied or rate limited; stop")
+              rec=j.get("data",[])
+              keys=matches(rec,expiry) if status==200 and isinstance(rec,list) else set()
+              print("EXPIRED_IDENTITY",json.dumps(dict(expiry=expiry,status=status,exact_matches=len(keys))),flush=True)
+              if len(keys)!=1:continue
+              resolved+=1
+              key=next(iter(keys))
+              # Choose actual traded session before expiry from frozen daily archive.
+              candidates=[r for r in rows if r["expiry"]==expiry]
+              day=max(r["day"] for r in candidates)
+              stamp=int(dt.datetime.combine(dt.date.fromisoformat(day),dt.time(23,59,59),ist).timestamp()*1000)
+              time.sleep(1)
+              status,j=get(chart,dict(instrumentKey=key,interval="I1",**{"from":stamp},limit=500))
+              if status in (401,403,429):raise SystemExit("Chart access denied or rate limited; stop")
+              candles=j.get("data",{}).get("candles",[]) if status==200 and isinstance(j.get("data"),dict) else []
+              ts=set();valid=bool(candles)
+              for c in candles:
+                  try:
+                      assert isinstance(c,list) and len(c)>=7
+                      n=float(c[0]);t=dt.datetime.fromtimestamp(n/(1000 if n>1e11 else 1),ist)
+                      o,h,l,cl,v,oi=map(float,c[1:7])
+                      assert all(map(math.isfinite,(o,h,l,cl,v,oi))) and 0<l<=min(o,cl)<=max(o,cl)<=h and v>=0 and oi>=0 and t.second==0 and t.microsecond==0 and t not in ts
+                      assert t.date().isoformat()<=day
+                      ts.add(t)
+                  except Exception:valid=False;break
+              valid=valid and any(t.date().isoformat()==day for t in ts)
+              sample_pass+=int(valid);failures+=int(not valid)
+              print("HISTORICAL_SAMPLE",json.dumps(dict(expiry=expiry,day=day,status=status,rows=len(candles),valid=valid)),flush=True)
+          print("HISTORY_GATE",json.dumps(dict(required=len(expiries),resolved=resolved,valid_samples=sample_pass,failed_samples=failures,full_download=False,backtest=False,raw_data_published=False)),flush=True)
+          if sample_pass!=len(expiries):raise SystemExit("Historical contract identity and sample access incomplete; do not backtest")
+          PY
