@@ -1,0 +1,166 @@
+name: BTC HAR strangle entry forecast comparison 2024-2025
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/btc-options-har-entry-forecast.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - uses: actions/download-artifact@v4
+        with:
+          name: btc-options-combined-long-momentum
+          run-id: 46216325066
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Compare causal forecasts and frozen entry ledger
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime as dt, json, math, pathlib, time, urllib.request, urllib.parse, statistics
+          from urllib.error import HTTPError
+          from collections import Counter
+          UTC=dt.timezone.utc
+          def stamp(d,h=0,m=0):
+              return int(dt.datetime.combine(d,dt.time(h,m),UTC).timestamp())
+          base="https://api.india.delta.exchange/v2/history/candles"
+          def candles(symbol,start,end,res="1m"):
+              q=urllib.parse.urlencode(dict(symbol=symbol,start=start,end=end,resolution=res))
+              for attempt in range(4):
+                  try:
+                      req=urllib.request.Request(base+"?"+q,headers={"Accept":"application/json","User-Agent":"btc-options-pilot/1.0"})
+                      with urllib.request.urlopen(req,timeout=20) as r: j=json.load(r)
+                      if j.get("success") is not True or not isinstance(j.get("result"),list): raise ValueError(str(j)[:250])
+                      data={}
+                      for x in j["result"]:
+                          t=int(x["time"])
+                          if t in data or not start<=t<=end: raise ValueError("duplicate/outside candle")
+                          o,c,h,l=[float(x[k]) for k in ("open","close","high","low")]
+                          if not all(math.isfinite(p) for p in (o,c,h,l)) or min(o,c,h,l)<0 or l>min(o,c) or h<max(o,c): raise ValueError("invalid OHLC")
+                          data[t]=(o,c,float(x.get("volume") or 0))
+                      return data
+                  except HTTPError as e:
+                      if e.code not in (429,500,502,503,504): raise
+                      if attempt==3: raise
+                  except (TimeoutError, OSError, ValueError):
+                      if attempt==3: raise
+                  time.sleep(2**attempt)
+          import numpy as np
+          prior=pathlib.Path("prior");out=pathlib.Path("entry-forecast-results");out.mkdir()
+          report=json.loads((prior/"summary.json").read_text())
+          audit=json.loads((prior/"data_audit.json").read_text())
+          trades=json.loads((prior/"trades.json").read_text())
+          assert len(report["variants"])==36 and len(audit)==730 and not report["missing_jobs"]
+          assert len({a["day"] for a in audit})==730
+          first=dt.date(2024,1,1);last=dt.date(2025,12,31)
+          # Pre-2024 observations are warm-up only, not trading observations.
+          start=stamp(first-dt.timedelta(days=143),12,30)-300
+          end=stamp(last,12,30)-300
+          assert end<stamp(dt.date(2026,1,1))
+          history={}
+          for t in range(start,end+1,1000*300):
+              history.update(candles("BTCUSD",t,min(end,t+999*300),"5m"))
+          daily={}
+          for i in range(-142,(last-first).days+1):
+              d=first+dt.timedelta(days=i);e=stamp(d,12,30)-300
+              ts=list(range(e-86400,e+1,300))
+              if not all(t in history and history[t][1]>0 for t in ts):continue
+              r=[math.log(history[b][1]/history[a][1]) for a,b in zip(ts,ts[1:])]
+              rv=sum(x*x for x in r)
+              bv=math.pi/2*len(r)/(len(r)-1)*sum(abs(x*y) for x,y in zip(r,r[1:]))
+              daily[d]=(rv,max(rv-bv,0.))
+          def features(d):
+              a=[daily.get(d-dt.timedelta(days=i)) for i in range(22)]
+              if any(x is None for x in a):return None
+              return [1.,a[0][0]*10000,sum(x[0] for x in a[:7])/7*10000,sum(x[0] for x in a)/22*10000,a[0][1]*10000]
+          def jump_forecast(d):
+              x=features(d);X=[];Y=[]
+              for i in range(120,0,-1):
+                  k=d-dt.timedelta(days=i)
+                  z=features(k);label=daily.get(k+dt.timedelta(days=1))
+                  if z is not None and label is not None:
+                      X.append(z);Y.append(label[0]*10000)
+              if x is None or len(X)<60:return None
+              beta,_,rank,_=np.linalg.lstsq(np.array(X),np.array(Y),rcond=None)
+              if rank!=5:return None
+              v=float(np.dot(x,beta))/10000
+              return math.sqrt(v*365) if math.isfinite(v) and v>0 else None
+          def actual(d,expiry):
+              ts=list(range(stamp(d,12,30)-300,stamp(expiry,12)-300+1,300))
+              if len(ts)<2 or not all(t in history and history[t][1]>0 for t in ts):return None
+              return sum(math.log(history[b][1]/history[a][1])**2 for a,b in zip(ts,ts[1:]))*365*86400/(ts[-1]-ts[0])
+          def valid(x):return x is not None and math.isfinite(x) and x>0
+          policies=("unfiltered","har","rv7","har_rv7_agreement","har_expansion","har_jump")
+          days={}
+          for a in audit:
+              d=dt.date.fromisoformat(a["day"]);expiry=dt.date.fromisoformat(a["expiry"])
+              assert first<=d<=last and expiry<=last
+              iv=a.get("iv");har=a.get("har");rv7=a.get("rv7")
+              rv1=math.sqrt(daily[d][0]*365) if d in daily else None
+              hj=jump_forecast(d)
+              h=har>iv if valid(har) and valid(iv) else None
+              r=rv7>iv if valid(rv7) and valid(iv) else None
+              expansion=rv1>rv7 if valid(rv1) and valid(rv7) else None
+              j=hj>iv if valid(hj) and valid(iv) else None
+              gate=dict(unfiltered=True,har=h,rv7=r,har_rv7_agreement=(h and r) if h is not None and r is not None else None,har_expansion=(h and expansion) if h is not None and expansion is not None else None,har_jump=j)
+              days[a["day"]]=dict(day=a["day"],iv=iv,har=har,rv7=rv7,rv1=rv1,har_jump=hj,realized_expiry=actual(d,expiry),gates=gate)
+          models=("iv","rv7","har","har_jump")
+          forecast=[]
+          for period in ("all","2024","2025"):
+              matched=[r for d,r in days.items() if (period=="all" or d.startswith(period)) and valid(r["realized_expiry"]) and all(valid(r[m]) for m in models)]
+              for m in models:
+                  y=np.array([r["realized_expiry"] for r in matched]);p=np.array([r[m]**2 for r in matched])
+                  row=dict(period=period,model=m,n=len(matched),mae=float(np.mean(abs(y-p))) if len(y) else None,rmse=float(np.sqrt(np.mean((y-p)**2))) if len(y) else None,qlike=float(np.mean(y/p-np.log(y/p)-1)) if len(y) else None)
+                  forecast.append(row);print("FORECAST",json.dumps(row),flush=True)
+          summary=[];monthly=[];ledger=[]
+          months=[f"{y}-{m:02d}" for y in (2024,2025) for m in range(1,13)]
+          for slip in ("0.0","0.01"):
+              for slab in ("reduced","standard"):
+                  suffix=slip+"_"+slab
+                  base=trades["daily_long_strangle_"+suffix]
+                  frozen=trades["daily_long_strangle_har_"+suffix]
+                  assert len(base)==247 and len(frozen)==174
+                  assert len({r["day"] for r in base})==247
+                  replay=[r for r in base if days[r["day"]]["gates"]["har"] is True]
+                  # Prove that the frozen HAR gate reproduces exactly the original
+                  # positions, entry/exit fills and PnL before testing alternatives.
+                  assert sorted(replay,key=lambda r:r["day"]) and len(replay)==len(frozen)
+                  for a,b in zip(sorted(replay,key=lambda r:r["day"]),sorted(frozen,key=lambda r:r["day"])):
+                      assert a["day"]==b["day"] and a["filled"]==b["filled"] and a["exits"]==b["exits"] and abs(a["net"]-b["net"])<1e-8
+                  matched_dates={r["day"] for r in base if all(days[r["day"]]["gates"][p] is not None for p in policies)}
+                  for policy in policies:
+                      for sample in ("available","matched"):
+                          eligible=[r for r in base if sample=="available" or r["day"] in matched_dates]
+                          rr=[r for r in eligible if days[r["day"]]["gates"][policy] is True]
+                          pnl={m:0. for m in months};timed=[]
+                          for r in rr:
+                              t=max(a[0] for a in r["exits"].values())
+                              m=dt.datetime.fromtimestamp(t,UTC).strftime("%Y-%m");assert m in pnl
+                              pnl[m]+=r["net"];timed.append((t,r["net"]))
+                              ledger.append(dict(policy=policy,sample=sample,cost=suffix,day=r["day"],net=r["net"]))
+                          gp=sum(r["net"] for r in rr if r["net"]>0);gl=-sum(r["net"] for r in rr if r["net"]<0)
+                          eq=peak=100.;dd=0.
+                          for t,x in sorted(timed):
+                              eq+=x;peak=max(eq,peak);dd=max(dd,(peak-eq)/peak*100)
+                          row=dict(policy=policy,sample=sample,slippage=slip,fee=slab,closed=len(rr),eligible=len(eligible),missing_signal=sum(days[r["day"]]["gates"][policy] is None for r in eligible),net_usd=sum(pnl.values()),pf=gp/gl if gl else None,wins=sum(r["net"]>0 for r in rr),losses=sum(r["net"]<0 for r in rr),positive_months=sum(x>1e-12 for x in pnl.values()),negative_months=sum(x< -1e-12 for x in pnl.values()),zero_months=sum(abs(x)<=1e-12 for x in pnl.values()),months_at_least_1usd=sum(x>=1 for x in pnl.values()),dd_pct=dd,year2024_usd=sum(x for m,x in pnl.items() if m.startswith("2024")),year2025_usd=sum(x for m,x in pnl.items() if m.startswith("2025")),worthless=sum(r["full"] and all(a[3]=="official_settlement" and a[1]==0 for a in r["exits"].values()) for r in rr),partial=sum(not r["full"] for r in rr))
+                          summary.append(row);print("ENTRY_RESULT",json.dumps(row),flush=True)
+                          monthly.extend(dict(policy=policy,sample=sample,cost=suffix,month=m,net_usd=x) for m,x in pnl.items())
+          assert len(summary)==48
+          for name,data in (("summary",summary),("monthly",monthly),("ledger",ledger),("forecasts",forecast),("daily_signals",list(days.values()))):
+              (out/(name+".json")).write_text(json.dumps(data,indent=2))
+          (out/"limitations.json").write_text(json.dumps(["2024-2025 entries only; pre-2024 warmup for historical volatility; no 2026 data. Repeated research period, not independent validation.","All six gates predeclared; no thresholds searched. HAR jump extension adds one lagged daily jump variance feature estimated by nonnegative realized variance minus bipower variation. Same 120-day training window/minimum 60 observations; not a replication of HARQ-F-J. Expansion compares past 24h RV to 7-day RV. Agreement uses HAR and RV7 above ATM IV; 50/50 variance blend would have the same gate sign as HAR and IV.","Frozen unfiltered strangle ledger provides realized execution proxies only for 247 observed positions; other scheduled dates have no executed trade in this ledger. The frozen HAR replay is required to match exactly. Missing forecasts are skips; matched comparisons use common available signals. No hypothetical fills invented.","5-minute perpetual returns proxy realized variance; not terminal option payoff or official index. Forecast accuracy does not imply profitability. Fixed $100 reference, fees/slippage inherited, no bid/ask or intraday drawdown."],indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: btc-options-har-entry-forecast
+          path: entry-forecast-results/
+          retention-days: 14
