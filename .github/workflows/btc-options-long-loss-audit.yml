@@ -1,0 +1,85 @@
+name: BTC options frozen HAR strangle loss audit 2024-2025
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/btc-options-long-loss-audit.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: btc-options-combined-long-momentum
+          run-id: 46216325066
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Audit frozen training ledger only
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib,json,datetime as dt,collections,statistics,math
+          p=pathlib.Path("prior");out=pathlib.Path("loss-audit");out.mkdir()
+          summary=json.loads((p/"summary.json").read_text())
+          trades=json.loads((p/"trades.json").read_text())
+          assert not summary["missing_jobs"] and len(summary["variants"])==36
+          audit=[];details=[];monthly=[];concentration=[]
+          for row in summary["variants"]:
+              v=row["variant"]
+              if not v.startswith("daily_long_strangle_har_"):continue
+              rr=trades[v]
+              assert row["unresolved"]==0 and len(rr)==row["closed"]
+              assert abs(sum(t["net"] for t in rr)-row["net_usd"])<1e-7
+              for t in rr:
+                  assert "2024-01-01"<=t["day"]<"2026-01-01" and t["expiry"]<"2026-01-01"
+                  assert all(dt.datetime.fromtimestamp(a[0],dt.timezone.utc).year in (2024,2025) for a in t["exits"].values())
+                  assert all(side==1 for _,side in t["legs"])
+              groups=collections.defaultdict(list);months=collections.defaultdict(list)
+              for t in rr:
+                  paid=sum(a[1]*.001 for a in t["filled"].values())
+                  recovered=sum(a[1]*.001 for a in t["exits"].values())
+                  assert abs(recovered-paid-t["gross"])<1e-7
+                  assert abs(t["gross"]-t["fees"]-t["net"])<1e-7
+                  official=all(a[3]=="official_settlement" for a in t["exits"].values())
+                  if not t["full"]:category="partial_execution"
+                  elif not official:category="other_exit"
+                  elif recovered==0:category="both_expired_worthless"
+                  elif t["gross"]<0:category="intrinsic_below_premium"
+                  elif t["net"]<0:category="fee_erased_gross_profit"
+                  else:category="net_nonnegative"
+                  sides=[t["legs"][int(i)][0].split("-")[0] for i,a in t["exits"].items() if a[3]=="official_settlement" and a[1]>0]
+                  end=dt.datetime.fromtimestamp(max(a[0] for a in t["exits"].values()),dt.timezone.utc).strftime("%Y-%m")
+                  item=dict(variant=v,day=t["day"],month=end,category=category,full=t["full"],gross=t["gross"],fees=t["fees"],net=t["net"],premium_paid=paid,recovered=recovered,settled_itm=sides,har=t["har"],iv=t["iv"],expected_move=t["expected_move"],legs=t["legs"],filled=t["filled"],exits=t["exits"])
+                  groups[category].append(item);months[end].append(item);details.append(item)
+              def summarize(items):
+                  losses=[x for x in items if x["net"]<0];wins=[x for x in items if x["net"]>0]
+                  return dict(positions=len(items),wins=len(wins),losses=len(losses),net=sum(x["net"] for x in items),gross=sum(x["gross"] for x in items),fees=sum(x["fees"] for x in items),total_losses=-sum(x["net"] for x in losses),total_wins=sum(x["net"] for x in wins),premium_paid=sum(x["premium_paid"] for x in items),recovered=sum(x["recovered"] for x in items))
+              for category,items in sorted(groups.items()):
+                  rec=dict(variant=v,category=category,**summarize(items));audit.append(rec);print("LOSS_CATEGORY",json.dumps(rec),flush=True)
+              for y in (2024,2025):
+                  for m in range(1,13):
+                      month=f"{y}-{m:02d}";items=months[month]
+                      monthly.append(dict(variant=v,month=month,**summarize(items),categories={c:sum(x["category"]==c for x in items) for c in groups}))
+              items=[x for g in groups.values() for x in g]
+              winners=sorted((x["net"] for x in items if x["net"]>0),reverse=True)
+              losers=sorted((-x["net"] for x in items if x["net"]<0),reverse=True)
+              rec=dict(variant=v,**summarize(items),top_1_win_share=winners[0]/sum(winners) if winners else None,top_5_win_share=sum(winners[:5])/sum(winners) if winners else None,net_without_top_5_wins=sum(x["net"] for x in items)-sum(winners[:5]),longest_losing_streak=0)
+              streak=0
+              for x in sorted(items,key=lambda x:x["day"]):
+                  streak=streak+1 if x["net"]<0 else 0
+                  rec["longest_losing_streak"]=max(streak,rec["longest_losing_streak"])
+              concentration.append(rec);print("LOSS_SUMMARY",json.dumps(rec),flush=True)
+          assert len(concentration)==4
+          for name,data in (("category_summary",audit),("positions",details),("monthly",monthly),("concentration",concentration)):
+              (out/(name+".json")).write_text(json.dumps(data,indent=2))
+          (out/"limitations.json").write_text(json.dumps(["Frozen 2024-2025 ledger only, no 2026 data or new market requests","Expiry payoff below premium identifies insufficient terminal intrinsic payoff, not separately measured theta decay; intraday path and early exits cannot be inferred","Top-five winner removal is a sensitivity diagnostic, not a proposed rule; long volatility naturally depends on occasional large winners","Historical traded minute opens remain execution proxies; missing inputs and fee scenarios inherited from original run","No strategy changes, optimization or independent validation"],indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: btc-options-har-strangle-training-loss-audit
+          path: loss-audit/
+          retention-days: 14
