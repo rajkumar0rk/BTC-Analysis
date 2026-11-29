@@ -42,15 +42,19 @@ jobs:
           def get(path,params=None,auth=True):
               url=base+path if auth else path
               if params:url+="?"+urllib.parse.urlencode(params)
-              headers={"Accept":"application/json"}
+              headers={"Accept":"application/json","Content-Type":"application/json","User-Agent":"upstox-history-research/1.0"}
               if auth:headers["Authorization"]="Bearer "+token
               req=urllib.request.Request(url,headers=headers)
               try:
                   with opener.open(req,timeout=30) as r:body=r.read()
                   return 200,json.loads(gzip.decompress(body) if body[:2]==b"\x1f\x8b" else body)
               except urllib.error.HTTPError as e:
-                  try:j=json.loads(e.read())
+                  body=e.read()
+                  try:j=json.loads(body)
                   except Exception:j={}
+                  # Classify response without logging body, headers or secrets.
+                  content_type=e.headers.get("Content-Type","").lower()
+                  print("HTTP_DIAGNOSTIC",json.dumps(dict(status=e.code,format="json" if "json" in content_type else "html" if "html" in content_type else "other",cloudflare_marker=bool(e.headers.get("CF-Ray")),json_error_object=isinstance(j,dict) and bool(j.get("errors")))),flush=True)
                   # Only allow documented error-code shapes in public logs.
                   codes=[v for x in j.get("errors",[]) if isinstance(x,dict) for v in [x.get("errorCode")] if isinstance(v,str) and re.fullmatch(r"UDAPI\d+",v)]
                   return e.code,{"codes":codes}
@@ -61,6 +65,15 @@ jobs:
           status,control=get(f"/v3/historical-candle/{control_key}/minutes/1/2025-01-02/2025-01-02")
           n=len(control.get("data",{}).get("candles",[])) if status==200 else 0
           print("STANDARD_HISTORY_CONTROL",json.dumps(dict(status=status,codes=control.get("codes",[]),rows=n,success=status==200 and n>0)),flush=True)
+          equity=urllib.parse.quote("NSE_EQ|INE848E01016",safe="")
+          for label,path in [
+              ("NSE_EQUITY_1M",f"/v3/historical-candle/{equity}/minutes/1/2025-01-02/2025-01-01"),
+              ("NSE_EQUITY_DAILY",f"/v3/historical-candle/{equity}/days/1/2025-01-03/2025-01-01"),
+              ("NSE_EXPIRED_FUTURES","/v2/expired-instruments/future/contract?"+urllib.parse.urlencode({"instrument_key":"NSE_INDEX|Nifty 50","expiry_date":"2025-01-30"}))]:
+              status,result=get(path)
+              data=result.get("data",{})
+              n=len(data) if isinstance(data,list) else len(data.get("candles",[])) if isinstance(data,dict) else 0
+              print("OTHER_DATA_CONTROL",json.dumps(dict(test=label,status=status,codes=result.get("codes",[]),rows=n)),flush=True)
           status,master=get("https://assets.upstox.com/market-quote/instruments/exchange/MCX.json.gz",auth=False)
           if status!=200 or not isinstance(master,list):
               print("MASTER_UNAVAILABLE",status);raise SystemExit(1)
@@ -68,6 +81,17 @@ jobs:
           keys={k for k in keys if isinstance(k,str) and k.startswith("MCX_")}
           print("MASTER_UNDERLYING_COUNT",len(keys))
           if len(keys)!=1:raise SystemExit("No unambiguous documented underlying key")
+          active=[r for r in master if r.get("underlying_key") in keys and r.get("instrument_type")=="FUT" and isinstance(r.get("instrument_key"),str)]
+          # A recent date range for a currently listed contract; an empty
+          # response may simply mean it had not traded.
+          if active:
+              active.sort(key=lambda r:str(r.get("expiry","")))
+              enc=urllib.parse.quote(active[0]["instrument_key"],safe="")
+              today=dt.date.today()
+              end=today-dt.timedelta(days=1);start=end-dt.timedelta(days=7)
+              status,result=get(f"/v3/historical-candle/{enc}/minutes/1/{end}/{start}")
+              n=len(result.get("data",{}).get("candles",[])) if status==200 else 0
+              print("OTHER_DATA_CONTROL",json.dumps(dict(test="MCX_ACTIVE_GOLDPETAL_RECENT_ACCESS_ONLY",status=status,codes=result.get("codes",[]),rows=n)),flush=True)
           key=next(iter(keys))
           with open("prior/contract_bars.csv") as f:rows=list(csv.DictReader(f))
           # One actual traded date per year, no 2026 requests.
