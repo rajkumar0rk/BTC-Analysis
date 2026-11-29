@@ -77,8 +77,48 @@ def trades(sp,entry,exit):
         i=b+1
     return np.asarray(result,dtype=np.int64).reshape(-1,4)
 
+
+def delta_only(B,D):
+    """Binance signal only, all P&L from Delta; directional exposure, not arbitrage."""
+    rows=[]; monthly=[]
+    for model in ['color_proxy','confirmed_close_next_open']:
+      if model=='color_proxy':
+        signal=B-D
+      else:
+        signal=B[3::4]-D[3::4]
+      for en in [100,200,300,400,500,750,1000]:
+        for ex in [0,25,50,100,150,200,250]:
+          if ex>=en: continue
+          if model=='color_proxy':
+            a,b,s,forced=trades(signal,en,ex).T
+            secs=((b//4)-(a//4))*60+((b%4)-(a%4))*20
+          else:
+            # Signals from completed closes, fill next minute's open.
+            # One position, do not reuse exit signal as entry; no missing candles.
+            aa,bb,ss,ff=trades(signal,en,ex).T
+            a=4*(aa+1); b=np.minimum(4*(bb+1),len(D)-1)
+            s=ss; forced=ff
+            secs=((b//4)-(a//4))*60+((b%4)-(a%4))*20
+          gross=s*(D[b]-D[a])
+          month=pd.to_datetime(START+(b//4)*60,unit='s',utc=True).strftime('%Y-%m')
+          for mode,rate in [('maker',.0002),('taker',.0005)]:
+            for scalper in [False,True]:
+              waiver=scalper&(secs<1800)
+              fee=1.18*rate*(D[a]+D[b]*(~waiver))
+              for slip in [0,10,50,100]:
+                net=(gross-fee-slip)*QTY
+                m=pd.Series(net,index=month,dtype=float).groupby(level=0).sum().reindex(MONTHS,fill_value=0)
+                eq=np.r_[0,np.cumsum(net)]
+                win=net[net>0].sum(); loss=-net[net<0].sum()
+                cfg=dict(model=model,entry=en,exit=ex,fee_mode=mode,assume_scalper=scalper,total_delta_slippage_points=slip)
+                rows.append(dict(**cfg,trades=len(net),net_usd=net.sum(),gross_points=gross.sum(),net_points=net.sum()/QTY,win_rate_pct=100*(net>0).mean() if len(net) else None,profitable_months=int((m>0).sum()),max_closed_drawdown_usd=(np.maximum.accumulate(eq)-eq).max(),profit_factor=win/loss if loss else None,forced_year_end_exits=int(forced.sum())))
+                monthly.extend(dict(**cfg,month=k,net_usd=v) for k,v in m.items())
+    pd.DataFrame(rows).sort_values('net_usd',ascending=False).to_csv(OUT/'delta_only_summary.csv',index=False)
+    pd.DataFrame(monthly).to_csv(OUT/'delta_only_monthly.csv',index=False)
+    print('Delta-only research complete',len(rows),flush=True)
+
 def main():
-    B,D=load(); sp=B-D; rows=[]; monthly=[]
+    B,D=load(); delta_only(B,D); sp=B-D; rows=[]; monthly=[]
     # Both markets use independent color paths with synthetic shared vertices at 0/20/40/60 sec.
     # Entry is detected/fills at a synthetic vertex, not proof of simultaneous quotes.
     for en in [100,200,300,400,500,750,1000]:
