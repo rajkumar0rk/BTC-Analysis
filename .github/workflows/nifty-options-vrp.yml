@@ -1,0 +1,222 @@
+name: NIFTY short straddle frozen entries VRP and regime 2024-2025
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/nifty-options-vrp.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: nifty-options-baseline-2024-2025
+          run-id: 46277084678
+          github-token: ${{ github.token }}
+          path: prior
+      - run: pip install pandas pyarrow huggingface_hub numpy
+      - name: Evaluate frozen entries using prior-only matched horizon forecasts
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pandas as pd,numpy as np,datetime as dt,math,json,pathlib,collections
+          from huggingface_hub import hf_hub_download
+          p=pathlib.Path("prior");report=json.loads((p/"summary.json").read_text())
+          cov=json.loads((p/"coverage.json").read_text())
+          observed=json.loads((p/"observed.json").read_text())
+          controls={float(r["slippage"]):r for r in report if r["strategy"]=="short_straddle"}
+          rows=sorted([r for r in observed if r["strategy"]=="short_straddle"],key=lambda r:r["day"])
+          assert len(rows)==len(cov)==485 and all(r["status"]=="full" for r in rows)
+          assert all(controls[x]["accounting_complete"] for x in (0.,.01,.03))
+          assert len({r["day"] for r in rows})==485
+          cc={r["day"]:r for r in cov}
+          start=dt.date(2024,1,1);cutoff=dt.date(2026,1,1)
+          assert all(start<=dt.date.fromisoformat(r["day"])<=dt.date.fromisoformat(r["expiry"])<cutoff for r in rows)
+          f=hf_hub_download("thetrademarkk/india-index-options-1m","index/NIFTY.parquet",repo_type="dataset",revision="0f4800e43e6f96cec0794369d78eb4d3c4211ef5")
+          spot=pd.read_parquet(f)
+          t=pd.to_datetime(spot.timestamp,errors="raise")
+          assert t.dt.tz is not None
+          spot=spot.assign(t=t.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None))
+          spot=spot[(spot.t>=pd.Timestamp(start))&(spot.t<pd.Timestamp(cutoff))].sort_values("t").copy()
+          assert not spot.t.duplicated().any()
+          spot["day"]=spot.t.dt.date
+          spot["minute"]=spot.t.dt.hour*60+spot.t.dt.minute
+          sessions={};bars=[];prior_close=None
+          # 5-minute returns ending at 09:19, 09:24, 09:29 etc.
+          # Total session RV includes previous observed close -> today's open
+          # and open -> first 5-minute close; no overnight variance omitted.
+          for day,g in spot.groupby("day",sort=True):
+              g=g.set_index("minute").sort_index()
+              full=day.weekday()<5 and set(range(555,930))<=set(g.index)
+              if not full:
+                  sessions[day]=None;prior_close=None;continue
+              a=g.loc[555:929]
+              assert (a[["open","high","low","close"]]>0).all().all()
+              closes=a.loc[list(range(559,930,5)),"close"].to_numpy(float)
+              op=float(a.iloc[0]["open"]);close=float(closes[-1])
+              v=np.diff(np.log(np.r_[op,closes]))**2
+              early=float(v[:3].sum())
+              rem=float(v[3:].sum())
+              intraday=float(v[3:69].sum()) # 09:29 close to 14:59 close
+              total=None if prior_close is None else float(v.sum()+math.log(op/prior_close)**2)
+              sessions[day]=dict(total=total,early=early,remaining=rem,intraday=intraday,close=close)
+              prior_close=close
+              for lo in range(555,930,15):
+                  b=a.loc[lo:lo+14]
+                  bars.append(dict(day=day,end=lo+14,high=float(b.high.max()),low=float(b.low.min()),close=float(b.close.iloc[-1])))
+          # ADX Wilder smoothing on completed regular-session 15m bars.
+          # Current-day filter reads first bar ending at 09:29 only.
+          def wilder(v,n):
+              out=np.full(len(v),np.nan);seed=[]
+              for i,x in enumerate(v):
+                  if not np.isfinite(x):seed=[];continue
+                  if i and np.isfinite(out[i-1]):out[i]=(out[i-1]*(n-1)+x)/n
+                  else:
+                      seed.append(x)
+                      if len(seed)==n:out[i]=np.mean(seed)
+              return out
+          b=pd.DataFrame(bars);h=b.high.to_numpy();l=b.low.to_numpy();c=b.close.to_numpy()
+          ph=np.r_[np.nan,h[:-1]];pl=np.r_[np.nan,l[:-1]];pc=np.r_[np.nan,c[:-1]]
+          up=h-ph;dn=pl-l
+          tr=np.maximum(h-l,np.maximum(abs(h-pc),abs(l-pc)))
+          plus=wilder(np.where(np.isnan(up),np.nan,np.where((up>dn)&(up>0),up,0)),14)
+          minus=wilder(np.where(np.isnan(dn),np.nan,np.where((dn>up)&(dn>0),dn,0)),14)
+          atr=wilder(tr,14)
+          dx=np.divide(100*abs(plus-minus),plus+minus,out=np.full(len(b),np.nan),where=(plus+minus)>0)
+          b["adx"]=wilder(dx,14)
+          adx={r.day:float(r.adx) for r in b.itertuples() if r.end==569 and np.isfinite(r.adx)}
+          # Direct horizon forecasts: for calendar DTE h, use previous
+          # 09:29 -> 15:29 on date+h windows. Non-trading days carry zero
+          # intraday observations; overnight gap booked when trading resumes.
+          # Observed incomplete or special sessions invalidate windows.
+          ordered=sorted(sessions)
+          features={}
+          for i,d in enumerate(ordered):
+              if i<22 or sessions[d] is None:continue
+              vs=[sessions[x]["total"] if sessions[x] else None for x in ordered[i-22:i]]
+              if any(v is None for v in vs):continue
+              features[d]=np.array([1.,vs[-1],np.mean(vs[-5:]),np.mean(vs)])
+          labels=collections.defaultdict(list)
+          for d in ordered:
+              if sessions[d] is None:continue
+              for horizon in range(8):
+                  end=d+dt.timedelta(days=horizon)
+                  if end>=cutoff or sessions.get(end) is None:continue
+                  between=[x for x in ordered if d<x<=end]
+                  vals=[sessions[x]["total"] if sessions[x] else None for x in between]
+                  if any(x is None for x in vals):continue
+                  total=sessions[d]["remaining"]+sum(vals)
+                  if not np.isfinite(total) or total<=0:continue
+                  labels[horizon].append(dict(day=d,end=end,total=total,intra=sessions[d]["intraday"],early=sessions[d]["early"],x=features.get(d)))
+          def regress(train,x,target):
+              if len(train)<60 or x is None:return None
+              xx=np.array([r["x"] for r in train]);yy=np.array([r[target] for r in train])
+              # scale predictors using training data only for numerical stability.
+              scale=np.maximum(np.max(np.abs(xx),axis=0),1e-12)
+              beta=np.linalg.lstsq(xx/scale,yy,rcond=None)[0]
+              v=float((x/scale)@beta)
+              return v if np.isfinite(v) and v>0 else None
+          def implied_total(f,k,premium):
+              # Zero-rate spot-forward proxy; solve for total variance, not annualized IV.
+              if not (f>0 and k>0 and abs(f-k)<premium<f+k):return None
+              def N(z):return .5*(1+math.erf(z/math.sqrt(2)))
+              def price(a):
+                  d1=math.log(f/k)/a+a/2;d2=d1-a
+                  return f*(2*N(d1)-1)-k*(2*N(d2)-1)
+              lo,hi=1e-8,5.
+              if not price(lo)<=premium<=price(hi):return None
+              for _ in range(60):
+                  mid=(lo+hi)/2
+                  if price(mid)<premium:lo=mid
+                  else:hi=mid
+              return ((lo+hi)/2)**2
+          signals={}
+          for r in rows:
+              d=dt.date.fromisoformat(r["day"]);expiry=dt.date.fromisoformat(r["expiry"])
+              h=(expiry-d).days
+              assert 0<=h<=7
+              v=cc[r["day"]]
+              iv=implied_total(v["spot"],v["atm"],v["expected_move"]) if v["expected_move"] else None
+              # No labels ending on or after current decision date.
+              hist=[z for z in labels[h] if z["end"]<d]
+              assert all(z["end"]<d for z in hist)
+              rv7=float(np.mean([z["total"] for z in hist[-7:]])) if len(hist)>=7 else None
+              train=[z for z in hist if z["x"] is not None][-120:]
+              har=regress(train,features.get(d),"total")
+              # Intraday premium allocation: past matched-horizon realized
+              # variance share, ratio of sums, not uniform wall-clock time.
+              share=float(sum(z["intra"] for z in hist[-120:])/sum(z["total"] for z in hist[-120:])) if len(hist)>=60 else None
+              # Intraday forecast uses same-day opening RV and prior daily/weekly/monthly RV.
+              def intrax(z):
+                  return np.r_[z["x"],z["early"]] if z["x"] is not None else None
+              itrain=[dict(x=intrax(z),intra=z["intra"]) for z in labels[0] if z["end"]<d and z["x"] is not None][-120:]
+              ix=np.r_[features[d],sessions[d]["early"]] if d in features and sessions.get(d) else None
+              intra=regress(itrain,ix,"intra")
+              a=adx.get(d)
+              flags=dict(A=True,B=None if iv is None or rv7 is None else iv>rv7,C=None if iv is None or har is None else iv>har,D=None if iv is None or share is None or intra is None else iv*share>intra,E=None if a is None else a<20)
+              flags["F"]=None if flags["C"] is None or flags["E"] is None else flags["C"] and flags["E"]
+              signals[r["day"]]=dict(day=r["day"],expiry=r["expiry"],horizon=h,iv_total=iv,rv7=rv7,har=har,intraday_share=share,intraday_forecast=intra,adx=a,history_count=len(hist),har_train_count=len(train),intra_train_count=len(itrain),flags=flags)
+          def fee(price,qty,side,day):
+              turnover=price*qty
+              exch=.0005 if day<dt.date(2024,4,1) else .000495 if day<dt.date(2024,10,1) else .0003503
+              stt=(.000625 if day<dt.date(2024,10,1) else .001) if side==-1 else 0
+              brokerage=20.;exchange=turnover*exch;ipft=turnover*.000005;sebi=turnover*.000001
+              gst=.18*(brokerage+exchange+ipft+sebi)
+              return brokerage+exchange+ipft+sebi+gst+turnover*(stt+(.00003 if side==1 else 0))
+          summary=[];ledger=[];monthly=[]
+          months=[f"{y}-{m:02d}" for y in (2024,2025) for m in range(1,13)]
+          for gate in "ABCDEF":
+              for slip in (0.,.005,.01):
+                  counts=collections.Counter();rr=[];pnl={m:0. for m in months};busy=-1
+                  for r in rows:
+                      d=dt.date.fromisoformat(r["day"]);entry=min(e["minute"] for e in r["events"] if e["action"]=="entry")
+                      if entry<=busy:counts["overlap_skip"]+=1;continue
+                      flag=signals[r["day"]]["flags"][gate]
+                      if flag is None:counts["missing_filter"]+=1;continue
+                      if not flag:counts["filter_rejected"]+=1;continue
+                      counts["closed"]+=1;busy=r["last_exit"];qty=r["lot"];events=[]
+                      for e in r["events"]:
+                          side=e["side"];day=pd.Timestamp(e["minute"]*60_000_000_000).date()
+                          px=e["price"] if e["action"]=="settlement_proxy" else e["price"]*(1+slip*side)
+                          cost=(px*qty*.00125 if side==-1 else 0.) if e["action"]=="settlement_proxy" else fee(px,qty,side,day)
+                          events.append(dict(**e,fill_price=px,cash=-side*px*qty,fee=cost))
+                      gross=sum(e["cash"] for e in events);fees=sum(e["fee"] for e in events);net=gross-fees
+                      m=pd.Timestamp(busy*60_000_000_000).strftime("%Y-%m");assert m in pnl
+                      pnl[m]+=net
+                      item=dict(gate=gate,slippage=slip,day=r["day"],expiry=r["expiry"],qty=qty,gross=gross,fees=fees,net=net,events=events,last_exit=busy)
+                      rr.append(item);ledger.append(item)
+                  assert sum(counts.values())==485
+                  gp=sum(r["net"] for r in rr if r["net"]>0);gl=-sum(r["net"] for r in rr if r["net"]<0)
+                  eq=peak=0.;dd=0.
+                  for r in rr:eq+=r["net"];peak=max(peak,eq);dd=max(dd,peak-eq)
+                  row=dict(gate=gate,slippage=slip,positions=len(rr),wins=sum(r["net"]>0 for r in rr),losses=sum(r["net"]<0 for r in rr),gross_inr=sum(r["gross"] for r in rr),fees_inr=sum(r["fees"] for r in rr),net_inr=sum(pnl.values()),pf=gp/gl if gl else None,positive_months=sum(x>1e-8 for x in pnl.values()),negative_months=sum(x< -1e-8 for x in pnl.values()),zero_months=sum(abs(x)<=1e-8 for x in pnl.values()),year2024_inr=sum(x for m,x in pnl.items() if m.startswith("2024")),year2025_inr=sum(x for m,x in pnl.items() if m.startswith("2025")),closed_pnl_dd_inr=dd,counts=dict(counts))
+                  if gate=="A" and slip in controls:
+                      assert len(rr)==controls[slip]["positions"] and abs(row["net_inr"]-controls[slip]["net_inr"])<1e-6
+                  summary.append(row);print("VRP_RESULT",json.dumps(row),flush=True)
+                  monthly.extend(dict(gate=gate,slippage=slip,month=m,net_inr=x) for m,x in pnl.items())
+          assert len(summary)==18
+          # Matched eligibility control: compare baseline PnL on only dates
+          # where each filter is defined, and selected/rejected partitions.
+          matched=[]
+          for gate in "BCDEF":
+              for slip in (0.,.005,.01):
+                  base=[r for r in ledger if r["gate"]=="A" and r["slippage"]==slip]
+                  yes=[r for r in base if signals[r["day"]]["flags"][gate] is True]
+                  no=[r for r in base if signals[r["day"]]["flags"][gate] is False]
+                  miss=[r for r in base if signals[r["day"]]["flags"][gate] is None]
+                  diag=dict(gate=gate,slippage=slip,selected=len(yes),rejected=len(no),missing=len(miss),selected_net=sum(r["net"] for r in yes),rejected_net=sum(r["net"] for r in no),missing_net=sum(r["net"] for r in miss))
+                  matched.append(diag);print("VRP_MATCHED",json.dumps(diag),flush=True)
+          out=pathlib.Path("nifty-vrp-results");out.mkdir()
+          for name,obj in (("summary",summary),("monthly",monthly),("ledger",ledger),("signals",signals),("matched",matched)):
+              (out/(name+".json")).write_text(json.dumps(obj,indent=2))
+          (out/"limitations.json").write_text(json.dumps(["Frozen 485 original short-straddle observations; 2024-2025 only, no pre-2024 warmup. Same entry/exit, fee, lot and settlement proxy; baseline exact PnL checked at 0 and 1% slippage. Naked short risk and no margin/liquidation model.","ATM straddle Black-76 total implied variance proxy, zero rates and spot as forward; not model-free variance swap or precise IV. No matched bid-ask. 7-window mean uses last seven completed same-calendar-DTE outcomes, not seven consecutive calendar days. Direct horizon HAR uses prior 1/5/22 session RV and rolling last 120 known outcomes, min60. Intraday share uses ratio of prior matched-horizon sums, with opening RV regression for remaining holding-period variance. Calendar gaps and unknown missing trading sessions may bias RV. 5-minute returns plus overnight gap. No future labels in gates. Observed incomplete/special sessions excluded as in baseline; historical gap may contain unknown sessions.","ADX(14) from completed 15m regular-session bars, ADX below 20 conventional weak trend threshold; no threshold optimization. F combines C and E. HAR and intraday forecasts are adaptations, not published trading rules. Missing forecasts skip trades; matched eligibility partitions reported to separate missing warmup from signal benefit.","Historical options candle fills and charges inherited from baseline. Fixed one historical lot, INR PnL and closed-trade drawdown not account returns. No real execution, contract notes, margin, intraday risk, or official settlement verified. Reused research period not independent validation."],indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nifty-options-vrp-2024-2025
+          path: nifty-vrp-results/
+          retention-days: 14
