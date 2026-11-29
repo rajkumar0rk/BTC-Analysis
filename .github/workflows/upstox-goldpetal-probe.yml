@@ -55,6 +55,12 @@ jobs:
                   codes=[v for x in j.get("errors",[]) if isinstance(x,dict) for v in [x.get("errorCode")] if isinstance(v,str) and re.fullmatch(r"UDAPI\d+",v)]
                   return e.code,{"codes":codes}
               except Exception:return 0,{"codes":["transport_or_decode_error"]}
+          # Historical Data is explicitly supported by the Analytics Token.
+          # Use documented index key and a known 2025 trading day, report counts only.
+          control_key=urllib.parse.quote("NSE_INDEX|Nifty 50",safe="")
+          status,control=get(f"/v3/historical-candle/{control_key}/minutes/1/2025-01-02/2025-01-02")
+          n=len(control.get("data",{}).get("candles",[])) if status==200 else 0
+          print("STANDARD_HISTORY_CONTROL",json.dumps(dict(status=status,codes=control.get("codes",[]),rows=n,success=status==200 and n>0)),flush=True)
           status,master=get("https://assets.upstox.com/market-quote/instruments/exchange/MCX.json.gz",auth=False)
           if status!=200 or not isinstance(master,list):
               print("MASTER_UNAVAILABLE",status);raise SystemExit(1)
