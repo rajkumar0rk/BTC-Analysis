@@ -1,0 +1,282 @@
+name: BTC intraday liquid ATM straddle research 2024-2025
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/btc-options-intraday-liquid-atm.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        month: ["2024-01", "2024-02", "2024-03", "2024-04", "2024-05", "2024-06", "2024-07", "2024-08", "2024-09", "2024-10", "2024-11", "2024-12", "2025-01", "2025-02", "2025-03", "2025-04", "2025-05", "2025-06", "2025-07", "2025-08", "2025-09", "2025-10", "2025-11", "2025-12"]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: btc-options-combined-har-maturity
+          run-id: 46220587859
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Fixed hourly sampling and causal 30-minute round trips
+        env:
+          RESEARCH_MONTH: ${{ matrix.month }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime as dt,json,math,pathlib,time,urllib.request,urllib.parse,os,collections,statistics
+          from urllib.error import HTTPError
+          from concurrent.futures import ThreadPoolExecutor
+          UTC=dt.timezone.utc
+          def stamp(d,h=0,m=0):
+              return int(dt.datetime.combine(d,dt.time(h,m),UTC).timestamp())
+          base="https://api.india.delta.exchange/v2/history/candles"
+          def candles(symbol,start,end,res="1m"):
+              q=urllib.parse.urlencode(dict(symbol=symbol,start=start,end=end,resolution=res))
+              for attempt in range(4):
+                  try:
+                      req=urllib.request.Request(base+"?"+q,headers={"Accept":"application/json","User-Agent":"btc-options-pilot/1.0"})
+                      with urllib.request.urlopen(req,timeout=20) as r: j=json.load(r)
+                      if j.get("success") is not True or not isinstance(j.get("result"),list): raise ValueError(str(j)[:250])
+                      data={}
+                      for x in j["result"]:
+                          t=int(x["time"])
+                          if t in data or not start<=t<=end: raise ValueError("duplicate/outside candle")
+                          o,c,h,l=[float(x[k]) for k in ("open","close","high","low")]
+                          if not all(math.isfinite(p) for p in (o,c,h,l)) or min(o,c,h,l)<0 or l>min(o,c) or h<max(o,c): raise ValueError("invalid OHLC")
+                          data[t]=(o,c,float(x.get("volume") or 0))
+                      return data
+                  except HTTPError as e:
+                      if e.code not in (429,500,502,503,504): raise
+                      if attempt==3: raise
+                  except (TimeoutError, OSError, ValueError):
+                      if attempt==3: raise
+                  time.sleep(2**attempt)
+          # Expiry-only pilot; no future prices used for selection. One position per family at a time.
+          def public(path,params=None):
+              url="https://api.india.delta.exchange/v2/"+path
+              if params: url+="?"+urllib.parse.urlencode(params)
+              for i in range(3):
+                  try:
+                      req=urllib.request.Request(url,headers={"Accept":"application/json","User-Agent":"btc-options-settlement-research/1.0"})
+                      with urllib.request.urlopen(req,timeout=15) as r: j=json.load(r)
+                      if j.get("success") is not True: return None
+                      return j
+                  except HTTPError as e:
+                      if e.code in (400,404,422): return None
+                      if i==2: raise
+                  except OSError:
+                      if i==2: raise
+                  time.sleep(2**i)
+          def product(sym):
+              j=public("products/"+urllib.parse.quote(sym,safe=""))
+              if not j: return None
+              r=j.get("result")
+              return r if isinstance(r,dict) and r.get("symbol")==sym else None
+          def parse_ts(v):
+              if isinstance(v,(int,float)): return int(v)
+              try: return int(dt.datetime.fromisoformat(str(v).replace("Z","+00:00")).timestamp())
+              except (ValueError,TypeError): return None
+          def settlement(sym,settle):
+              p=product(sym)
+              if not p: return None,"product_unavailable"
+              try:
+                  value=float(p["settlement_price"])
+                  if not math.isfinite(value) or value<0 or parse_ts(p.get("settlement_time"))!=settle: return None,"invalid_settlement"
+                  if abs(float(p["contract_value"])-.001)>1e-12: return None,"unexpected_multiplier"
+                  return value,"official"
+              except (KeyError,TypeError,ValueError): return None,"missing_settlement"
+          def fee(s,p,slab):
+              rate,cap={"standard":(.0003,.10),"monsoon":(.00015,.05),"reduced":(.0001,.035)}[slab]
+              return min(s*rate,p*cap)*.001*1.18
+          # Hoang & Baur (2020), DOI 10.1002/fut.22144 motivates historical/IV forecast comparison.
+          # This is an adaptation, not a replication of their data or a published trading rule.
+          def N(x): return .5*(1+math.erf(x/math.sqrt(2)))
+          def implied(f,k,T,p):
+              if not (f>0 and k>0 and T>0 and abs(f-k)<p<f+k): return None
+              def value(v):
+                  a=v*math.sqrt(T)
+                  d1=math.log(f/k)/a+a/2; d2=d1-a
+                  return f*(2*N(d1)-1)-k*(2*N(d2)-1)
+              lo,hi=.0001,5.
+              if not value(lo)<=p<=value(hi): return None
+              for _ in range(50):
+                  mid=(lo+hi)/2
+                  if value(mid)<p: lo=mid
+                  else: hi=mid
+              return (lo+hi)/2
+          cutoff=stamp(dt.date(2026,1,1))
+          audit=json.loads(pathlib.Path("prior/data_audit.json").read_text())
+          all_days=[a for a in audit if a["freq"]=="daily"]
+          assert len(all_days)==730 and len({a["day"] for a in all_days})==730
+          days=[a for a in all_days if a["day"].startswith(os.environ["RESEARCH_MONTH"])]
+          def prices(s,start,end):
+              assert start<=end<cutoff and (end-start)//60+1<=2000
+              return candles(s,start,end)
+          def examine(a):
+              day=dt.date.fromisoformat(a["day"]);expiry=dt.date.fromisoformat(a["expiry"])
+              en=stamp(day,12,30);settle=stamp(expiry,12)
+              assert en<settle<cutoff
+              # Fixed all-hours sampling, no hour-of-day selection or optimization.
+              # Strike chosen at original daily ATM anchor using preentry information.
+              clock=list(range(en+1800,settle-35*60,3600))
+              search=a.get("strike_search",[])
+              k=search[0].get("selected") if search else None
+              diag=dict(day=str(day),scheduled=len(clock),strike=k)
+              if k is None:
+                  return [],diag
+              syms=[f"{kind}-BTC-{k}-{expiry.strftime('%d%m%y')}" for kind in ("C","P")]
+              end=settle-60
+              marks=[prices("MARK:"+s,en-60,end) for s in syms]
+              books=[prices(s,en-60,end) for s in syms]
+              spot=prices("BTCUSD",en-60,end)
+              def positive(b,t):return t in b and b[t][0]>0 and b[t][2]>0
+              def first(b,lo,hi):return next((t for t in range(lo,hi+1,60) if positive(b,t)),None)
+              diag["common_mark_minutes"]=sum(all(t in b and b[t][1]>0 for b in marks) and t in spot for t in range(en,end+1,60))
+              diag["expected_minutes"]=(settle-en)//60
+              rows=[]
+              settled_cache={}
+              for t in clock:
+                  rec=dict(day=str(day),signal=t,eligible=False,reason="missing_signal",direction=None,entry=[],exit=[],errors=[],last_exit=None)
+                  rows.append(rec)
+                  # Completed 1m marks separated by exactly 30 minutes.
+                  if not all(x in b and b[x][1]>0 for b in marks for x in (t-60,t-31*60)) or t-60 not in spot:continue
+                  prev=sum(b[t-31*60][1] for b in marks);cur=sum(b[t-60][1] for b in marks)
+                  if prev<=0 or spot[t-60][1]<=0:continue
+                  rec["signal_return"]=cur/prev-1
+                  rec["direction"]="reversal" if cur<prev else "continuation" if cur>prev else "flat"
+                  # Same strike throughout session; retain only economically near
+                  # the money at decision time: strike distance <= current straddle premium.
+                  rec["near_money"]=abs(spot[t-60][1]-k)<=cur
+                  if not rec["near_money"]:rec["reason"]="outside_expected_move";continue
+                  if not all(any(positive(b,x) for x in range(t-300,t,60)) for b in books):
+                      rec["reason"]="preentry_illiquid";continue
+                  rec.update(eligible=True,reason="no_fill")
+                  # Buy call first then put at least one minute later, deadline
+                  # five minutes including the decision minute. No future data used in gate.
+                  f0=first(books[0],t,t+240)
+                  if f0 is None:continue
+                  f1=first(books[1],f0+60,t+240)
+                  fills=[f0,f1]
+                  rec["paired"]=f1 is not None
+                  rec["reason"]="paired" if f1 is not None else "partial"
+                  for i,ft in enumerate(fills):
+                      if ft is None:continue
+                      if ft not in spot or spot[ft][0]<=0:
+                          rec["errors"].append("missing_entry_spot");continue
+                      rec["entry"].append(dict(i=i,t=ft,price=books[i][ft][0],spot=spot[ft][0]))
+                      # Fixed 30m decision-to-exit horizon; partial abort at 5m.
+                      target=t+1800 if f1 is not None else t+300
+                      xt=first(books[i],target,target+240)
+                      if xt is None:
+                          # Irrevocable sell instruction remains live; subsequent
+                          # first positive-volume candle, then official settlement.
+                          xt=first(books[i],target+300,end)
+                      if xt is not None:
+                          if xt not in spot or spot[xt][0]<=0:
+                              rec["errors"].append("missing_exit_spot");continue
+                          rec["exit"].append(dict(i=i,t=xt,price=books[i][xt][0],spot=spot[xt][0],settlement=False,target=target))
+                      else:
+                          if i not in settled_cache:settled_cache[i]=settlement(syms[i],settle)
+                          px,status=settled_cache[i]
+                          if px is None or end not in spot or spot[end][1]<=0:
+                              rec["errors"].append("unresolved_settlement:"+status);continue
+                          rec["exit"].append(dict(i=i,t=settle,price=px,spot=spot[end][1],settlement=True,target=target))
+                  if rec["errors"]:rec["reason"]="unresolved"
+                  else:
+                      assert len(rec["entry"])==len(rec["exit"])==(2 if f1 is not None else 1)
+                      rec["last_exit"]=max(e["t"] for e in rec["exit"])
+              return rows,diag
+          observations=[];coverage=[]
+          with ThreadPoolExecutor(max_workers=2) as pool:
+              for rr,d in pool.map(examine,days):
+                  observations.extend(rr);coverage.append(d)
+                  print("DAY",d["day"],"scheduled",d["scheduled"],"eligible",sum(r["eligible"] for r in rr),flush=True)
+          out=pathlib.Path("intraday-observed");out.mkdir()
+          for name,data in (("observations",observations),("coverage",coverage)):
+              (out/(name+".json")).write_text(json.dumps(data))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intraday-atm-${{ matrix.month }}
+          path: intraday-observed/
+          retention-days: 14
+  aggregate:
+    needs: replay
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: intraday-atm-*
+          path: monthly
+      - name: Compare fixed hypotheses and costs without future selection
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json,pathlib,collections,datetime as dt,statistics,math
+          months=[f"{y}-{m:02d}" for y in (2024,2025) for m in range(1,13)]
+          observations=[];coverage=[]
+          for m in months:
+              p=pathlib.Path("monthly")/("intraday-atm-"+m)
+              assert (p/"observations.json").exists(),m
+              observations.extend(json.loads((p/"observations.json").read_text()))
+              coverage.extend(json.loads((p/"coverage.json").read_text()))
+          assert len(coverage)==730 and len({r["day"] for r in coverage})==730
+          assert len({r["signal"] for r in observations})==len(observations)
+          observations.sort(key=lambda r:r["signal"])
+          def fee(s,p,slab):
+              rate,cap={"standard":(.0003,.10),"reduced":(.0001,.035)}[slab]
+              return min(s*rate,p*cap)*.001*1.18
+          summary=[];ledger=[];monthly=[]
+          total_slots=sum(r["scheduled"] for r in coverage)
+          for gate in ("unfiltered","reversal","continuation"):
+              for slab in ("reduced","standard"):
+                  for slip in (0.,.01,.03):
+                      counts=collections.Counter();counts["missing_strike_slots"]=total_slots-len(observations)
+                      busy=-1;halt=False;rr=[];pnl={m:0. for m in months}
+                      for r in observations:
+                          if halt:counts["halted"]+=1;continue
+                          if r["signal"]<=busy:counts["overlap_skip"]+=1;continue
+                          if not r["eligible"]:counts[r["reason"]]+=1;continue
+                          if gate!="unfiltered" and r["direction"]!=gate:counts["gate_skip"]+=1;continue
+                          counts[r["reason"]]+=1
+                          if r["reason"]=="no_fill":continue
+                          if r["errors"]:halt=True;continue
+                          busy=r["last_exit"]
+                          debit=sum(e["price"]*(1+slip)*.001 for e in r["entry"])
+                          credit=sum(e["price"]*(1 if e["settlement"] else 1-slip)*.001 for e in r["exit"])
+                          fees=sum(fee(e["spot"],e["price"]*(1+slip),slab) for e in r["entry"])+sum(fee(e["spot"],e["price"]*(1 if e["settlement"] else 1-slip),slab) for e in r["exit"])
+                          gross=credit-debit;net=gross-fees
+                          delay=max((e["t"]-e["target"])//60 for e in r["exit"])
+                          m=dt.datetime.fromtimestamp(busy,dt.timezone.utc).strftime("%Y-%m");assert m in pnl
+                          pnl[m]+=net
+                          x=dict(gate=gate,fee=slab,slippage=slip,day=r["day"],signal=r["signal"],last_exit=busy,paired=r["paired"],gross=gross,fees=fees,net=net,exit_delay_minutes=delay,settlement_legs=sum(e["settlement"] for e in r["exit"]),entry_debit=debit,entry=r["entry"],exit=r["exit"])
+                          rr.append(x);ledger.append(x)
+                      assert sum(counts.values())==total_slots
+                      eq=peak=100.;dd=0.
+                      for r in rr:eq+=r["net"];peak=max(peak,eq);dd=max(dd,(peak-eq)/peak*100)
+                      gp=sum(r["net"] for r in rr if r["net"]>0);gl=-sum(r["net"] for r in rr if r["net"]<0)
+                      row=dict(gate=gate,fee=slab,slippage=slip,positions=len(rr),paired=sum(r["paired"] for r in rr),partial=sum(not r["paired"] for r in rr),wins=sum(r["net"]>0 for r in rr),losses=sum(r["net"]<0 for r in rr),gross_usd=sum(r["gross"] for r in rr),fees_usd=sum(r["fees"] for r in rr),net_usd=sum(pnl.values()),pf=gp/gl if gl else None,positive_months=sum(x>1e-12 for x in pnl.values()),negative_months=sum(x< -1e-12 for x in pnl.values()),zero_months=sum(abs(x)<=1e-12 for x in pnl.values()),year2024_usd=sum(x for m,x in pnl.items() if m.startswith("2024")),year2025_usd=sum(x for m,x in pnl.items() if m.startswith("2025")),closed_trade_dd_pct=dd,exit_within_5m=sum(r["exit_delay_minutes"]<=4 for r in rr),median_exit_delay_minutes=statistics.median(r["exit_delay_minutes"] for r in rr) if rr else None,max_exit_delay_minutes=max((r["exit_delay_minutes"] for r in rr),default=None),settlement_positions=sum(r["settlement_legs"]>0 for r in rr),accounting_complete=not halt,counts=dict(counts))
+                      summary.append(row);print("INTRADAY_RESULT",json.dumps(row),flush=True)
+                      monthly.extend(dict(gate=gate,fee=slab,slippage=slip,month=m,net_usd=x) for m,x in pnl.items())
+          assert len(summary)==18
+          diag=dict(days=len(coverage),strike_days=sum(r["strike"] is not None for r in coverage),scheduled_slots=total_slots,observed_slots=len(observations),eligible=sum(r["eligible"] for r in observations),paired_candidates=sum(r.get("paired",False) for r in observations),common_mark_minutes=sum(r.get("common_mark_minutes",0) for r in coverage),expected_mark_minutes=sum(r.get("expected_minutes",0) for r in coverage))
+          print("INTRADAY_COVERAGE",json.dumps(diag),flush=True)
+          out=pathlib.Path("intraday-results");out.mkdir()
+          for name,data in (("summary",summary),("monthly",monthly),("ledger",ledger),("coverage",coverage),("coverage_summary",diag)):
+              (out/(name+".json")).write_text(json.dumps(data,indent=2))
+          (out/"limitations.json").write_text(json.dumps(["Only 2024-2025; no 2026. Fixed hourly schedule from daily anchor plus 30 minutes, no clock-hour optimization. Same daily preentry ATM strike, not dynamically reselected; strike distance no greater than current straddle premium. This is a near-money proxy, not a delta filter.","Hypothesis motivated by equity-option half-hour reversals and Bitcoin-option illiquidity research, not a replication of delta-neutral portfolios or proof of a crypto edge. Unfiltered and positive-return continuation controls use identical activity and moneyness rules. Negative raw combined mark return is not a delta-hedged return.","Fixed five-minute activity and entry windows, 30-minute decision-to-exit, partial abort, persistent delayed exits and official residual settlement; no future exit availability selection. One position per independent variant; skip overlap, halt on unresolved accounting.","0.001 BTC per leg, $100 fixed reference for return and closed-trade drawdown only, no compounding or capital/margin constraint. If equity becomes nonpositive the fixed-size research ledger is not an executable account simulation. Standard and reduced fee assumptions plus GST; settlement notional proxy. 0/1/3% adverse premium slippage per trade leg, not measured bid-ask quotes.","Historical positive-volume candle opens are execution proxies only; no queue, simultaneous leg execution, depth, actual spread, historical fee eligibility or intraday equity verification. Reused research data, no independent validation."],indent=2))
+          if any(not r["accounting_complete"] for r in summary):raise SystemExit("Unresolved accounting")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: btc-options-intraday-liquid-atm
+          path: intraday-results/
+          retention-days: 14
