@@ -1,0 +1,180 @@
+name: BTC options tail probability forecast audit 2024-2025
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/btc-options-tail-audit.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: btc-options-combined-har-liquidity
+          run-id: 46168670930
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Compare causal expiry return distributions
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime as dt,json,math,pathlib,time,urllib.request,urllib.parse,statistics
+          from urllib.error import HTTPError
+          from collections import Counter
+          from statistics import NormalDist
+          UTC=dt.timezone.utc
+          def stamp(d,h=0,m=0): return int(dt.datetime.combine(d,dt.time(h,m),UTC).timestamp())
+          base="https://api.india.delta.exchange/v2/history/candles"
+          def candles(symbol,start,end,res="1m"):
+              q=urllib.parse.urlencode(dict(symbol=symbol,start=start,end=end,resolution=res))
+              for attempt in range(4):
+                  try:
+                      req=urllib.request.Request(base+"?"+q,headers={"Accept":"application/json","User-Agent":"btc-options-pilot/1.0"})
+                      with urllib.request.urlopen(req,timeout=20) as r: j=json.load(r)
+                      if j.get("success") is not True or not isinstance(j.get("result"),list): raise ValueError(str(j)[:250])
+                      data={}
+                      for x in j["result"]:
+                          t=int(x["time"])
+                          if t in data or not start<=t<=end: raise ValueError("duplicate/outside candle")
+                          o,c,h,l=[float(x[k]) for k in ("open","close","high","low")]
+                          if not all(math.isfinite(p) for p in (o,c,h,l)) or min(o,c,h,l)<0 or l>min(o,c) or h<max(o,c): raise ValueError("invalid OHLC")
+                          data[t]=(o,c,float(x.get("volume") or 0))
+                      return data
+                  except HTTPError as e:
+                      if e.code not in (429,500,502,503,504): raise
+                      if attempt==3: raise
+                  except (TimeoutError, OSError, ValueError):
+                      if attempt==3: raise
+                  time.sleep(2**attempt)
+          out=pathlib.Path("tail-audit");out.mkdir()
+          audit=json.loads(pathlib.Path("prior/data_audit.json").read_text())
+          trades=json.loads(pathlib.Path("prior/trades.json").read_text())
+          days=[r for r in audit if r["freq"]=="daily"]
+          assert len(days)==730 and len({r["day"] for r in days})==730
+          first=dt.date(2024,1,1);last=dt.date(2025,12,31)
+          start=stamp(first-dt.timedelta(days=130),12,30)-300
+          end=stamp(last,12,30)-300
+          history={}
+          for t in range(start,end+1,1000*300):
+              history.update(candles("BTCUSD",t,min(end,t+999*300),"5m"))
+          def close(t):
+              v=history.get(t)
+              return v[1] if v and v[1]>0 else None
+          daily={};returns={}
+          for i in range(-129,(last-first).days+1):
+              d=first+dt.timedelta(days=i);en=stamp(d,12,30)-300
+              times=list(range(en-86400,en+1,300))
+              if all(close(t) is not None for t in times):
+                  daily[d]=sum(math.log(close(b)/close(a))**2 for a,b in zip(times,times[1:]))
+              ex=stamp(d+dt.timedelta(days=1),12)-300
+              if ex<=end and close(en) and close(ex):
+                  returns[d]=math.log(close(ex)/close(en))
+          horizon=(23.5/24)/365
+          def rvscale(d):
+              x=[daily.get(d-dt.timedelta(days=j)) for j in range(7)]
+              if any(v is None for v in x):return None
+              v=sum(x)/7*(23.5/24)
+              return math.sqrt(v) if v>0 else None
+          def quantile(x,q):
+              x=sorted(x);i=q*(len(x)-1);j=int(i)
+              return x[j]+(i-j)*(x[min(j+1,len(x)-1)]-x[j])
+          normal=NormalDist()
+          levels=(.05,.10,.90,.95)
+          models=("historical","filtered_rv7","gaussian_har","gaussian_iv_proxy")
+          rows=[];skipped=Counter()
+          for a in days:
+              d=dt.date.fromisoformat(a["day"]);en=stamp(d,12,30)-300
+              if d not in returns:skipped["missing_realized_return"]+=1;continue
+              if not a.get("iv") or not a.get("har"):skipped["missing_frozen_forecast"]+=1;continue
+              hist=[];residual=[]
+              for i in range(120,0,-1):
+                  past=d-dt.timedelta(days=i)
+                  # Previous observation expires 30 minutes before today's entry.
+                  if past not in returns:continue
+                  hist.append(returns[past])
+                  sigma=rvscale(past)
+                  if sigma:residual.append(returns[past]/sigma)
+              sigma=rvscale(d)
+              if len(hist)<60 or len(residual)<60 or not sigma:
+                  skipped["insufficient_history"]+=1;continue
+              # Filtered historical simulation adaptation: scale past shocks using only
+              # their own pre-entry RV7; today's scale is also entirely pre-entry.
+              filtered=[z*sigma for z in residual]
+              # Physical Gaussian HAR baseline assumes zero log-return drift.
+              # IV Gaussian is Black-76 risk-neutral lognormal proxy, not physical probability.
+              har_sd=a["har"]*math.sqrt(horizon);iv_sd=a["iv"]*math.sqrt(horizon)
+              params={"gaussian_har":(0.,har_sd),"gaussian_iv_proxy":(-iv_sd**2/2,iv_sd)}
+              samples={"historical":hist,"filtered_rv7":filtered}
+              searches=a["strike_search"]
+              if not searches:skipped["missing_strike_search"]+=1;continue
+              f=searches[0]["target"]
+              if not f>0:skipped["invalid_underlying"]+=1;continue
+              move=f*a["blend"]*math.sqrt(horizon)*math.sqrt(2/math.pi)
+              strikes={}
+              for kind,direction in (("P",-1),("C",1)):
+                  target=f+direction*move
+                  found=[s["selected"] for s in searches if s["kinds"]==[kind] and not s.get("liquid_required") and abs(s["target"]-target)<1e-6 and s["selected"] is not None]
+                  if found:strikes[kind]=found[0]
+              # Actual underlying expiry price is a BTC perpetual proxy, not official index.
+              # Match its return to its own entry close. Frozen short strikes are translated
+              # into return thresholds against the actual 5-minute entry close.
+              actual=returns[d];p0=close(en)
+              row=dict(day=a["day"],year=d.year,actual_return=actual,historical_n=len(hist),filtered_n=len(residual),strikes=strikes,forecasts={})
+              for model in models:
+                  if model in samples:
+                      x=samples[model]
+                      qs={str(q):quantile(x,q) for q in levels}
+                      # Add-one smoothing prevents false certainty from finite history.
+                      cdf=lambda z:(sum(v<=z for v in x)+1)/(len(x)+2)
+                  else:
+                      mu,sd=params[model]
+                      qs={str(q):mu+sd*normal.inv_cdf(q) for q in levels}
+                      cdf=lambda z:normal.cdf((z-mu)/sd)
+                  probs={}
+                  for kind,k in strikes.items():
+                      threshold=math.log(k/p0)
+                      prob=cdf(threshold) if kind=="P" else 1-cdf(threshold)
+                      probs[kind]=dict(prob=max(1e-8,min(1-1e-8,prob)),actual=int(actual<threshold if kind=="P" else actual>threshold))
+                  row["forecasts"][model]=dict(quantiles=qs,breaches=probs)
+              rows.append(row)
+          def mean(x):return statistics.mean(x) if x else None
+          result=[];calibration=[]
+          for period in ("all",2024,2025):
+              sample=[r for r in rows if period=="all" or r["year"]==period]
+              for model in models:
+                  for q in levels:
+                      pairs=[(r["actual_return"],r["forecasts"][model]["quantiles"][str(q)]) for r in sample]
+                      errors=[y-p for y,p in pairs]
+                      result.append(dict(period=period,model=model,quantile=q,n=len(pairs),observed_below=mean([int(e<0) for e in errors]),pinball=mean([max(q*e,(q-1)*e) for e in errors])))
+                  for side in ("P","C","both"):
+                      obs=[x for r in sample for k,x in r["forecasts"][model]["breaches"].items() if side=="both" or k==side]
+                      calibration.append(dict(period=period,model=model,side=side,n=len(obs),mean_predicted=mean([x["prob"] for x in obs]),actual_rate=mean([x["actual"] for x in obs]),brier=mean([(x["prob"]-x["actual"])**2 for x in obs]),log_loss=mean([-math.log(x["prob"] if x["actual"] else 1-x["prob"]) for x in obs])))
+          # Separately evaluate official settlement outcomes only for historical complete entries.
+          # This execution-selected subset is descriptive, not representative of all signals.
+          ledger=trades["daily_condor_liquid_wing_har_iv_blend_0.0_reduced"]
+          byday={r["day"]:r for r in rows};official=[]
+          for t in ledger:
+              if not t["full"] or t["day"] not in byday:continue
+              r=byday[t["day"]]
+              for i,exit in t["exits"].items():
+                  sym,side=t["legs"][int(i)]
+                  if side!=-1 or exit[3]!="official_settlement":continue
+                  kind,k=sym.split("-")[0],int(sym.split("-")[2])
+                  if r["strikes"].get(kind)!=k:continue
+                  official.append(dict(day=t["day"],side=kind,actual=int(exit[1]>0),probs={m:r["forecasts"][m]["breaches"][kind]["prob"] for m in models}))
+          for name,data in (("daily_forecasts",rows),("quantile_metrics",result),("breach_metrics",calibration),("official_subset",official)):
+              (out/(name+".json")).write_text(json.dumps(data,indent=2))
+          print("SAMPLE",json.dumps(dict(scheduled=len(days),matched=len(rows),skipped=dict(skipped),official_short_legs=len(official))),flush=True)
+          for r in result:print("QUANTILE",json.dumps(r),flush=True)
+          for r in calibration:print("BREACH",json.dumps(r),flush=True)
+          (out/"limitations.json").write_text(json.dumps(["Research-inspired comparison, not replication of a published trading strategy","120-day history and 60 minimum observations retained from HAR design; RV7 filter adaptation, not GARCH-FHS replication","5/10% quantile levels are evaluation levels, not optimized entry rules","5-minute BTC perpetual is a settlement price proxy; IV Black-76 proxy is risk-neutral not a physical density estimate","Missing dates excluded jointly; selected complete official subset is descriptive only","No 2026 data, no strategy rule changes, no profit-based model selection; 2024-2025 already researched"],indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: btc-options-tail-probability-audit
+          path: tail-audit/
+          retention-days: 14
