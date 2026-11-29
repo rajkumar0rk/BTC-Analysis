@@ -1,0 +1,194 @@
+name: Original EMA ST 1m Color validation
+on:
+  push:
+    branches: ['research/original-ema-st-color-1m-validation']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: f0330fcec61f7c115d13f93e2b766fa722519e71
+          path: original_isolated
+          sparse-checkout: |
+            scripts
+            vps-btc-ema-st
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 0a777a376ef07254673c65e9af8b3e7a3cafa60d
+          path: original_pm
+          sparse-checkout: |
+            scripts
+            vps-btc-ema-st
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6 pandas==2.2.3 numba==0.61.2
+      - run: |
+          cat > scripts/_original_ema_st_replay.py <<'PY'
+          import sys,json,hashlib,math
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          ROOT=Path.cwd()
+          sys.path.insert(0,str(ROOT/'original_isolated/scripts'))
+          sys.path.insert(0,str(ROOT/'original_pm/scripts'))
+          from replay_btc_ema_st_screenshot import indicators
+          import replay_btc_eth_portfolio_margin as pm
+          import replay_eth_ema_st_preliq_fixed_0p20 as iso
+          sys.path.insert(0,str(ROOT/'scripts'))
+          import research_rsi14_reversal_multiple_r_2024 as btc24
+          import inspect
+          MINUTES={}
+          original_pm=pm.replay;original_iso=iso.replay
+          def replace_once(s,a,b):
+              assert s.count(a)==1,(a,s.count(a))
+              return s.replace(a,b,1)
+          def color_high_first(o,h,l,c):
+              return c<o or (c==o and h-o<o-l)
+          assert not color_high_first(100,101,90,100.5)
+          assert color_high_first(100,110,99,99.5)
+          assert not color_high_first(100,101,99,100)
+          assert color_high_first(100,101,98,100)
+          a=inspect.getsource(pm.synthetic_exit)
+          a=replace_once(a,'if h-o<o-l else (','if color_high_first(o,h,l,c) else (')
+          pm.color_high_first=color_high_first
+          exec(a,pm.__dict__)
+          a=inspect.getsource(iso.eth_path_exit)
+          a=replace_once(a,'if h-o<o-l else','if color_high_first(o,h,l,c) else')
+          iso.color_high_first=color_high_first
+          exec(a,iso.__dict__)
+          def pm_minutes(mins,p):
+              trace=[]
+              for j,(o,h,l,c) in enumerate(mins):
+                  xp,p['sl'],p['best'],p['active'],reason,path=pm.synthetic_exit(o,h,l,c,p)
+                  trace.extend(path)
+                  if xp is not None:return xp,p['sl'],p['best'],p['active'],reason,trace,j
+              return None,p['sl'],p['best'],p['active'],None,trace,14
+          def iso_minutes(mins,s):
+              for j,(o,h,l,c) in enumerate(mins):
+                  if (s['side']==1 and o<=s['liq_price']) or (s['side']==-1 and o>=s['liq_price']):
+                      return o,s['sl'],s['best'],s['active'],'liquidation',j
+                  xp,s['sl'],s['best'],s['active'],reason=iso.eth_path_exit(o,h,l,c,s['side'],s['entry_price'],s['sl'],s['best'],s['active'],s['liq_price'])
+                  if xp is not None:return xp,s['sl'],s['best'],s['active'],reason,j
+              return None,s['sl'],s['best'],s['active'],None,14
+          pm_color_exit=pm.synthetic_exit;iso_color_exit=iso.eth_path_exit
+          # Reconstruct original path functions from pinned files (inspect source refers to original files).
+          import ast
+          def original_function(module,name):
+              src=Path(module.__file__).read_text()
+              node=next(n for n in ast.parse(src).body if isinstance(n,ast.FunctionDef) and n.name==name)
+              return ast.get_source_segment(src,node)
+          exec(original_function(pm,'synthetic_exit'),pm.__dict__)
+          exec(original_function(iso,'eth_path_exit'),iso.__dict__)
+          pm_original_exit=pm.synthetic_exit;iso_original_exit=iso.eth_path_exit
+          pm.MINUTES=iso.MINUTES=MINUTES
+          pm.pm_minutes=pm_minutes;iso.iso_minutes=iso_minutes
+          a=original_function(pm,'replay')
+          a=replace_once(a,'    f=df.reset_index()','    minute_bars=MINUTES[df.attrs["minute_key"]]\n    f=df.reset_index()')
+          a=replace_once(a,'xp,p["sl"],p["best"],p["active"],reason,path=synthetic_exit(\n                op[i],hi[i],lo[i],cl[i],p)','xp,p["sl"],p["best"],p["active"],reason,path,j=pm_minutes(minute_bars[i*15:(i+1)*15],p)')
+          a=replace_once(a,'hold=(i-p["entry_index"])*15','hold=(i-p["entry_index"]-1)*15+j+1')
+          a=replace_once(a,'exit_utc=str(pd.Timestamp(times[i])+pd.Timedelta(minutes=15))','exit_utc=str(pd.Timestamp(times[i])+pd.Timedelta(minutes=j+1))')
+          a=replace_once(a,'def replay(','def replay_color(')
+          exec(a,pm.__dict__)
+          a=original_function(iso,'replay')
+          a=replace_once(a,'    arr=df.reset_index()','    minute_bars=MINUTES[df.attrs["minute_key"]]\n    arr=df.reset_index()')
+          left=a.index('            if ((s["side"]==1 and op[i]<=s["liq_price"])')
+          right=a.index('            if xp is None and (',left)
+          a=a[:left]+'            xp,s["sl"],s["best"],s["active"],reason,j=iso_minutes(minute_bars[i*15:(i+1)*15],s)\n'+a[right:]
+          a=replace_once(a,'duration_minutes=(i-s["entry_idx"])*15','duration_minutes=(i-s["entry_idx"]-1)*15+j+1')
+          a=replace_once(a,'exit_utc=str(pd.Timestamp(times[i])+pd.Timedelta(minutes=15))','exit_utc=str(pd.Timestamp(times[i])+pd.Timedelta(minutes=j+1))')
+          a=replace_once(a,'def replay(','def replay_color(')
+          exec(a,iso.__dict__)
+          def activate_color():
+              pm.synthetic_exit=pm_color_exit;iso.eth_path_exit=iso_color_exit
+              pm.replay=pm.replay_color;iso.replay=iso.replay_color
+          out=ROOT/'scratch/original_ema_st_replay';out.mkdir(parents=True,exist_ok=True)
+          def aggregate(df):
+              ts=df.time.to_numpy(dtype=np.int64)
+              assert len(ts)>0 and np.all(np.diff(ts)==60)
+              df=df.copy();df['dt']=pd.to_datetime(df.time,unit='s',utc=True)
+              df=df.set_index('dt')
+              b=df.resample('15min',origin='epoch',label='left',closed='left').agg({'open':'first','high':'max','low':'min','close':'last','volume':'sum','time':'count'})
+              assert (b.time==15).all()
+              rich=indicators(b.drop(columns='time'))
+              key=len(MINUTES);MINUTES[key]=df[['open','high','low','close']].to_numpy(dtype=float)
+              rich.attrs['minute_key']=key
+              return rich
+          def read(path,sha,n):
+              assert hashlib.sha256(path.read_bytes()).hexdigest()==sha,path
+              d=pd.read_csv(path,compression='gzip')
+              assert len(d)==n and (d.high>=d[['open','close']].max(axis=1)).all() and (d.low<=d[['open','close']].min(axis=1)).all()
+              return d[['time','open','high','low','close','volume']]
+          def regular(asset):
+              p=ROOT/f'data/delta_india/{asset}USD/1m'
+              m=json.loads((p/'manifest.json').read_text())
+              return aggregate(pd.concat([read(p/x['file'],x['sha256_gzip'],x['observed_candles']) for x in m['partitions'] if x['missing_minutes']==0],ignore_index=True))
+          def eth24(months):
+              dfs=[]
+              for month in months:
+                  p=ROOT/f'data/delta_india/2024_recovery_candidates/ETHUSD/{month}'
+                  x=next(a for a in json.loads((p/'manifest.json').read_text())['series'] if a['series']=='trade_1m')
+                  assert x['missing']==0 and x['synthetic_rows']==0 and x['overlap_conflicts']==0
+                  dfs.append(read(p/x['file'],x['sha256'],x['observed']))
+              return aggregate(pd.concat(dfs,ignore_index=True))
+          def run(b,asset,kind,offer):
+              if kind=='isolated':
+                  z,s=iso.replay(b,0,'threshold',guarded=False,offer=offer)
+                  profit='change_usd';wallet='portfolio_after_usd';reason='exit_reason'
+              else:
+                  z,s=pm.replay(b,asset,0,.01,offer,'threshold')
+                  profit='net_pnl_usd';wallet='wallet_after_usd';reason='reason'
+              return z,s,profit,wallet,reason
+          def report(b,asset,kind,period,offer,nov=False,expected=None):
+              z,s,profit,wallet,reason=run(b,asset,kind,offer)
+              if expected is not None:
+                  assert math.isclose(s['net_profit_usd'],expected,abs_tol=.011),(asset,kind,s['net_profit_usd'],expected)
+              if len(z):
+                  groups=z.groupby('exit_month_ist')
+                  months={str(k):dict(net=round(float(g[profit].sum()),4),trades=len(g),win_rate=round(float((g[profit]>0).mean()*100),2)) for k,g in groups}
+              else:months={}
+              sub=z[z.exit_month_ist=='2026-11'] if nov and len(z) else z
+              p=sub[profit] if len(sub) else pd.Series(dtype=float)
+              gain=float(p[p>0].sum());loss=-float(p[p<0].sum())
+              opening=float(sub[wallet].iloc[0]-p.iloc[0]) if len(sub) else 100.
+              equity=peak=opening;dd=0.
+              for n in p:
+                  equity+=n;peak=max(peak,equity);dd=max(dd,(peak-equity)/peak*100)
+              row=dict(asset=asset,model=kind,period=period,offer=offer,start=str(b.index[0]),end=str(b.index[-1]+pd.Timedelta(minutes=15)),trades=len(sub),net=round(float(p.sum()),4),win_rate=round(float((p>0).mean()*100),2) if len(p) else None,pf=round(gain/loss,4) if loss else None,dd_pct=round(dd,3),liquidations=int((sub[reason]=='liquidation').sum()) if len(sub) else 0,opening=round(opening,4),ending=round(equity,4),open_at_end=s.get('open_trade_at_end',s.get('open_position_at_end')),months=({k:v for k,v in months.items() if k=='2026-11'} if nov else months))
+              print('RESULT',json.dumps(row,allow_nan=False),flush=True)
+              z.to_csv(out/f'{asset}_{kind}_{period}_{offer}.csv.gz',index=False,compression='gzip')
+              return row
+          btc=regular('BTC');eth=regular('ETH')
+          b24=aggregate(pd.DataFrame([(t,float(o),float(h),float(l),float(c),float(v)) for t,o,h,l,c,v in btc24.candles_2024()],columns=['time','open','high','low','close','volume']))
+          e24a=eth24(['2024-05']);e24b=eth24(['2024-10','2024-11','2024-12'])
+          result=[]
+          configs=[('BTC','portfolio',btc,'2026-11-19',778.3418,[('2024',b24)]),('ETH','portfolio',eth,'2026-11-18',1840.4477,[('2024_may',e24a),('2024_oct_dec',e24b)]),('ETH','isolated',eth,'2026-11-18',1919.6212,[('2024_may',e24a),('2024_oct_dec',e24b)])]
+          for asset,kind,b,oldend,expected,blocks in configs:
+              original=b[b.index<pd.Timestamp(oldend,tz='UTC')]
+              # Check actual source parity, do not substitute a different strategy if it fails.
+              result.append(report(original,asset,kind,'original_parity',True,expected=expected))
+          activate_color()
+          for asset,kind,b,oldend,expected,blocks in configs:
+              for offer in (True,False):
+                  result.append(report(b,asset,kind,'full_color',offer))
+                  for label,bars in blocks:
+                      result.append(report(bars,asset,kind,label,offer))
+                  result.append(report(b,asset,kind,'nov2026',offer,nov=True))
+          (out/'results.json').write_text(json.dumps(result,indent=2,allow_nan=False))
+          PY
+          python scripts/_original_ema_st_replay.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: original-ema-st-color-1m
+          path: scratch/original_ema_st_replay/
+          if-no-files-found: error
