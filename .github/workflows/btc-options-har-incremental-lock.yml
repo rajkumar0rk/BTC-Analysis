@@ -1,0 +1,196 @@
+name: BTC frozen HAR strangle incremental profit lock 2024-2025
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/btc-options-har-incremental-lock.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: btc-options-combined-long-momentum
+          run-id: 46216325066
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Replay frozen entries and causal early exits
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib,json,datetime as dt,collections,math,urllib.request,urllib.parse,time
+          from urllib.error import HTTPError
+          from concurrent.futures import ThreadPoolExecutor
+          p=pathlib.Path("prior");out=pathlib.Path("incremental-lock-results");out.mkdir()
+          report=json.loads((p/"summary.json").read_text())
+          trades=json.loads((p/"trades.json").read_text())
+          assert not report["missing_jobs"] and len(report["variants"])==36
+          frozen={v:rr for v,rr in trades.items() if v.startswith("daily_long_strangle_har_")}
+          assert len(frozen)==4
+          policies=("expiry","half_premium_stop","breakeven_after_double","trail_half_profit_after_double","incremental_lock","stop_and_incremental_lock")
+          base="https://api.india.delta.exchange/v2/history/candles"
+          cutoff=int(dt.datetime(2026,1,1,tzinfo=dt.timezone.utc).timestamp())
+          def candles(sym,start,end):
+              assert start<=end<cutoff and (end-start)//60+1<=2000
+              q=urllib.parse.urlencode(dict(symbol=sym,start=start,end=end,resolution="1m"))
+              for attempt in range(4):
+                  try:
+                      req=urllib.request.Request(base+"?"+q,headers={"Accept":"application/json","User-Agent":"btc-options-intraday-research/1.0"})
+                      with urllib.request.urlopen(req,timeout=25) as r:j=json.load(r)
+                      if j.get("success") is not True or not isinstance(j.get("result"),list):raise ValueError(str(j)[:200])
+                      rows={}
+                      for x in j["result"]:
+                          t=int(x["time"]);o,c,h,l=[float(x[k]) for k in ("open","close","high","low")];vol=float(x.get("volume") or 0)
+                          if t in rows or not start<=t<=end or t%60 or not all(math.isfinite(a) for a in (o,c,h,l,vol)) or min(o,c,h,l,vol)<0 or l>min(o,c) or h<max(o,c):raise ValueError("invalid OHLC")
+                          rows[t]=(o,c,vol)
+                      return rows
+                  except HTTPError as e:
+                      if e.code not in (429,500,502,503,504) or attempt==3:raise
+                  except (OSError,ValueError):
+                      if attempt==3:raise
+                  time.sleep(2**attempt)
+          def fee(s,p,slab):
+              rate,cap={"standard":(.0003,.10),"reduced":(.0001,.035)}[slab]
+              return min(s*rate,p*cap)*.001*1.18
+          # Every variant preserves exact stored entry fills and costs, including partial aborts.
+          groups=collections.defaultdict(dict)
+          for v,rr in frozen.items():
+              old=next(x for x in report["variants"] if x["variant"]==v)
+              assert old["unresolved"]==0 and len(rr)==old["closed"]==174
+              assert abs(sum(r["net"] for r in rr)-old["net_usd"])<1e-7
+              for r in rr:
+                  assert "2024-01-01"<=r["day"]<"2026-01-01" and r["expiry"]<"2026-01-01"
+                  assert all(a[0]<cutoff for a in r["exits"].values())
+                  groups[r["day"]][v]=r
+          assert len(groups)==174 and all(len(g)==4 for g in groups.values())
+          records=[];coverage=[]
+          def process(item):
+              day,g=item
+              exemplar=next(iter(g.values()))
+              rows=[];diag=dict(day=day,full=exemplar["full"])
+              if not exemplar["full"]:
+                  for v,r in g.items():
+                      for policy in policies:rows.append(dict(variant=v,policy=policy,day=day,net=r["net"],gross=r["gross"],fees=r["fees"],baseline_net=r["net"],full=False,trigger=None,reason="original_partial",exits=r["exits"],baseline_worthless=False))
+                  return rows,diag
+              assert len(exemplar["legs"])==2 and all(side==1 for _,side in exemplar["legs"])
+              assert all(r["full"] and r["legs"]==exemplar["legs"] and [a[0] for a in r["filled"].values()]==[a[0] for a in exemplar["filled"].values()] for r in g.values())
+              assert all(a[3]=="official_settlement" for a in exemplar["exits"].values())
+              start=max(a[0] for a in exemplar["filled"].values())
+              settle=max(a[0] for a in exemplar["exits"].values())
+              end=settle-60
+              symbols=[s for s,side in exemplar["legs"]]
+              # Marks drive decisions; positive-volume traded candles drive separate sell fills.
+              marks=[candles("MARK:"+s,start,end) for s in symbols]
+              actual=[candles(s,start,end) for s in symbols]
+              spot=candles("BTCUSD",start,end)
+              clock=list(range(start,end+1,60))
+              common=[t for t in clock if t in spot and all(t in a and a[t][1]>0 for a in marks)]
+              diag.update(minutes=len(clock),common_mark_minutes=len(common),mark_counts=[len(a) for a in marks],positive_trade_minutes=[sum(x[2]>0 and x[0]>0 for x in a.values()) for a in actual],underlying_minutes=len(spot))
+              # No missing mark is interpreted as zero or carried forward.
+              # Midpoint based on actual final entry fill and expiry; rounded upward to minute.
+              midpoint=start+math.ceil((settle-start)/120)*60
+              for v,r in g.items():
+                  slip=float(v.split("_")[-2]);slab=v.split("_")[-1]
+                  debit=sum(a[1]*.001+a[2] for a in r["filled"].values())
+                  assert debit>0
+                  orig=r["exits"];worthless=all(a[1]==0 for a in orig.values())
+                  # Net liquidation value at a completed mark minute, including estimated exit costs.
+                  # Stop loses half the all-in entry debit; target doubles it (net return +100%).
+                  signals=[]
+                  for t in common:
+                      if t+60>=settle:continue
+                      pp=[a[t][1]*(1-slip) for a in marks]
+                      cash=sum(x*.001-fee(spot[t][1],x,slab) for x in pp)
+                      signals.append((t+60,(cash-debit)/debit))
+                  for policy in policies:
+                      trigger=None;reason="expiry"
+                      peak_return=None
+                      active=False
+                      floor=None
+                      lock_updates=0
+                      if policy!="expiry":
+                          for t,ret in signals:
+                              # Same -50% initial stop and +100% activation anchors
+                              # as the preceding experiment. No threshold grid.
+                              if policy in ("half_premium_stop","stop_and_incremental_lock") and not active and ret<=-.5:
+                                  trigger=t;reason="stop";break
+                              if policy in ("breakeven_after_double","trail_half_profit_after_double","incremental_lock","stop_and_incremental_lock"):
+                                  if not active:
+                                      if ret>=1:
+                                          active=True;peak_return=ret
+                                          if policy in ("incremental_lock","stop_and_incremental_lock"):
+                                              floor=float(math.floor(ret)-1);lock_updates=1
+                                      continue
+                                  peak_return=max(peak_return,ret)
+                                  if policy in ("incremental_lock","stop_and_incremental_lock"):
+                                      # Activate at +100%, lock 0%; each completed
+                                      # +100 percentage-point rung raises floor by 100.
+                                      # A jump across several rungs updates all at once.
+                                      new_floor=float(math.floor(peak_return)-1)
+                                      assert floor is not None and new_floor>=floor
+                                      if new_floor>floor:lock_updates+=int(new_floor-floor);floor=new_floor
+                                  else:floor=0. if policy=="breakeven_after_double" else .5*peak_return
+                                  if ret<=floor:
+                                      trigger=t;reason="incremental" if policy in ("incremental_lock","stop_and_incremental_lock") else "breakeven" if policy=="breakeven_after_double" else "trail";break
+                      exits={str(i):list(orig[str(i)]) for i in range(2)}
+                      filled_early=0
+                      if trigger is not None:
+                          # Irrevocable exit instruction, no re-entry; each long leg
+                          # fills at its own next positive-volume minute open, or settles.
+                          for i in range(2):
+                              for t in range(trigger,settle,60):
+                                  a=actual[i].get(t)
+                                  if a and a[0]>0 and a[2]>0 and t in spot:
+                                      px=a[0]*(1-slip)
+                                      exits[str(i)]=[t,px,fee(spot[t][0],px,slab),"early_sell"]
+                                      filled_early+=1;break
+                      gross=sum((exits[i][1]-a[1])*.001 for i,a in r["filled"].items())
+                      fees=sum(a[2]+exits[i][2] for i,a in r["filled"].items())
+                      net=gross-fees
+                      if policy=="expiry":assert abs(net-r["net"])<1e-8
+                      rows.append(dict(variant=v,policy=policy,day=day,net=net,gross=gross,fees=fees,baseline_net=r["net"],full=True,trigger=trigger,reason=reason,protection_activated=active,peak_return=peak_return,lock_floor=floor,lock_updates=lock_updates,early_legs=filled_early,exits=exits,baseline_worthless=worthless,entry_debit=debit,common_mark_minutes=len(common),expected_minutes=len(clock)))
+              return rows,diag
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              for rr,diag in pool.map(process,sorted(groups.items())):
+                  records.extend(rr);coverage.append(diag)
+                  print("DATE",diag["day"],"marks",diag.get("common_mark_minutes"),"/",diag.get("minutes"),flush=True)
+          summary=[];monthly=[]
+          months=[f"{y}-{m:02d}" for y in (2024,2025) for m in range(1,13)]
+          for v in sorted(frozen):
+              for policy in policies:
+                  rr=[r for r in records if r["variant"]==v and r["policy"]==policy]
+                  assert len(rr)==174
+                  net=sum(r["net"] for r in rr);gp=sum(r["net"] for r in rr if r["net"]>0);gl=-sum(r["net"] for r in rr if r["net"]<0)
+                  pnl={m:0. for m in months};timed=[]
+                  for r in rr:
+                      t=max(a[0] for a in r["exits"].values())
+                      m=dt.datetime.fromtimestamp(t,dt.timezone.utc).strftime("%Y-%m");assert m in pnl
+                      pnl[m]+=r["net"];timed.append((t,r["net"]))
+                  eq=peak=100.;dd=0.
+                  for t,x in sorted(timed):
+                      eq+=x;peak=max(eq,peak);dd=max(dd,(peak-eq)/peak*100)
+                  triggered=[r for r in rr if r["trigger"] is not None]
+                  basewins=[r for r in rr if r["baseline_net"]>0]
+                  baseloss=[r for r in rr if r["baseline_net"]<0]
+                  worthless=[r for r in rr if r["baseline_worthless"]]
+                  row=dict(variant=v,policy=policy,positions=len(rr),wins=sum(r["net"]>0 for r in rr),losses=sum(r["net"]<0 for r in rr),net_usd=net,gross_usd=sum(r["gross"] for r in rr),fees_usd=sum(r["fees"] for r in rr),pf=gp/gl if gl else None,positive_months=sum(x>1e-12 for x in pnl.values()),negative_months=sum(x< -1e-12 for x in pnl.values()),zero_months=sum(abs(x)<=1e-12 for x in pnl.values()),months_at_least_1usd=sum(x>=1 for x in pnl.values()),year2024_usd=sum(x for m,x in pnl.items() if m.startswith("2024")),year2025_usd=sum(x for m,x in pnl.items() if m.startswith("2025")),closed_trade_dd_pct=dd,triggered=len(triggered),stop_triggers=sum(r["reason"]=="stop" for r in triggered),protection_activated=sum(r.get("protection_activated",False) for r in rr),breakeven_triggers=sum(r["reason"]=="breakeven" for r in triggered),trail_triggers=sum(r["reason"]=="trail" for r in triggered),incremental_triggers=sum(r["reason"]=="incremental" for r in triggered),lock_updates=sum(r.get("lock_updates",0) for r in rr),incremental_below_lock=sum(r["reason"]=="incremental" and r["net"]<r["entry_debit"]*r["lock_floor"]-1e-12 for r in triggered),both_early=sum(r.get("early_legs")==2 for r in triggered),one_early=sum(r.get("early_legs")==1 for r in triggered),no_early=sum(r.get("early_legs")==0 for r in triggered),protection_exit_negative=sum(r["reason"] in ("trail","breakeven","incremental") and r["net"]<0 for r in triggered),max_exit_delay_minutes=max(((max(a[0] for a in r["exits"].values())-r["trigger"])/60 for r in triggered),default=None),incremental_net=sum(r["net"]-r["baseline_net"] for r in rr),baseline_win_increment=sum(r["net"]-r["baseline_net"] for r in basewins),baseline_loss_increment=sum(r["net"]-r["baseline_net"] for r in baseloss),baseline_worthless_increment=sum(r["net"]-r["baseline_net"] for r in worthless))
+                  summary.append(row);print("EXIT_RESULT",json.dumps(row),flush=True)
+                  monthly.extend(dict(variant=v,policy=policy,month=m,net_usd=x) for m,x in pnl.items())
+          assert len(summary)==24
+          full=[d for d in coverage if d["full"]]
+          diag=dict(positions=len(coverage),full=len(full),total_minutes=sum(d["minutes"] for d in full),common_mark_minutes=sum(d["common_mark_minutes"] for d in full),complete_mark_positions=sum(d["common_mark_minutes"]==d["minutes"] for d in full),zero_mark_positions=sum(d["common_mark_minutes"]==0 for d in full),positions_at_least_95pct_mark_coverage=sum(d["common_mark_minutes"]>=.95*d["minutes"] for d in full))
+          print("EXIT_COVERAGE",json.dumps(diag),flush=True)
+          for name,data in (("summary",summary),("monthly",monthly),("positions",records),("coverage",coverage),("coverage_summary",diag)):
+              (out/(name+".json")).write_text(json.dumps(data,indent=2))
+          (out/"limitations.json").write_text(json.dumps(["Only frozen 2024-2025 entries, no new entry filters or 2026 data. Partial original entries/aborts unchanged.","Prespecified incremental floor: activate at +100% net return on combined all-in entry debit, lock 0%; at each additional 100 percentage points of peak net return increase floor by 100 percentage points, never lower it. Same activation anchor as prior study; step size chosen as a simple experimental rule, not an optimized or published optimum. Compare with and without prior -50% initial stop. Prior expiry, SL, breakeven and proportional trailing controls retained.","Completed simultaneous 1m mark closes drive decisions, no forward fill. Missing mark intervals may hide triggers; report coverage, no interpolation.","Exit fills use independent next positive-volume minute opens with adverse slippage; no bid/ask, no guaranteed size or atomic execution; remaining legs settle officially. Breakeven, incremental and trail levels are triggers, not guaranteed fills.","Fee scenarios inherited, not historical verified schedule. Closed-trade drawdown only. Reused research period; not independent validation.","Compare saved losses versus lost winners; do not select solely on monthly return."],indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: btc-options-har-strangle-incremental-lock
+          path: incremental-lock-results/
+          retention-days: 14
