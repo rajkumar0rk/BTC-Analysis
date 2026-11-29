@@ -1,0 +1,155 @@
+name: BTC options data snooping and frozen loss audit
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/btc-options-selection-audit.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - uses: actions/download-artifact@v4
+        with:
+          name: btc-options-combined-risk-reward
+          run-id: 46164550074
+          github-token: ${{ github.token }}
+          path: prior/risk
+      - uses: actions/download-artifact@v4
+        with:
+          name: btc-options-combined-har-rv
+          run-id: 46165972588
+          github-token: ${{ github.token }}
+          path: prior/har
+      - uses: actions/download-artifact@v4
+        with:
+          name: btc-options-combined-har-liquidity
+          run-id: 46168670930
+          github-token: ${{ github.token }}
+          path: prior/liquid
+      - uses: actions/download-artifact@v4
+        with:
+          name: btc-options-combined-har-condor-validation-2026
+          run-id: 46208759945
+          github-token: ${{ github.token }}
+          path: prior/validation
+      - name: Audit selection and actual settlement losses
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib,json,datetime as dt,collections,math
+          import numpy as np
+          root=pathlib.Path("prior");out=pathlib.Path("selection-audit");out.mkdir()
+          start=dt.date(2024,1,1);end=dt.date(2026,1,1)
+          dates=[start+dt.timedelta(days=i) for i in range((end-start).days)]
+          lookup={str(d):i for i,d in enumerate(dates)}
+          all_rows=[];groups=collections.defaultdict(list)
+          for name,expected in (("risk",20),("har",144),("liquid",144)):
+              p=root/name
+              summary=json.loads((p/"summary.json").read_text())
+              trades=json.loads((p/"trades.json").read_text())
+              assert not summary["missing_jobs"] and len(summary["variants"])==expected
+              for row in summary["variants"]:
+                  v=row["variant"];rr=trades.get(v,[])
+                  cost=tuple(v.split("_")[-2:])
+                  x=np.zeros(len(dates));full=np.zeros(len(dates));partial=np.zeros(len(dates))
+                  for r in rr:
+                      # Closed-position PnL assigned to final exit date; cash baseline zero.
+                      t=max(a[0] for a in r["exits"].values())
+                      d=dt.datetime.fromtimestamp(t,dt.timezone.utc).date().isoformat()
+                      i=lookup[d]
+                      x[i]+=r["net"];(full if r["full"] else partial)[i]+=r["net"]
+                  assert abs(float(x.sum())-row["net_usd"])<1e-7
+                  # Include zero trade models and partial entry costs, but unresolved
+                  # accounting makes a candidate ineligible (reported, not silently discarded).
+                  meta=dict(source=name,variant=v,cost=cost,closed=row["closed"],full=row.get("full_closed",0),partial=row.get("partial_closed",0),missing_input_days=row["missing_input_days"],unresolved=row["unresolved"],net=float(x.sum()),full_net=float(full.sum()),partial_net=float(partial.sum()))
+                  all_rows.append(meta)
+                  if row["unresolved"]==0:groups[cost].append((meta,x))
+          def stationary_indices(n,mean_block,reps,seed):
+              rng=np.random.default_rng(seed)
+              ix=np.empty((reps,n),dtype=np.int32)
+              ix[:,0]=rng.integers(n,size=reps)
+              for j in range(1,n):
+                  new=rng.random(reps)<1/mean_block
+                  ix[:,j]=np.where(new,rng.integers(n,size=reps),(ix[:,j-1]+1)%n)
+              return ix
+          tests=[];candidates=[]
+          # Fee and slippage scenarios are external conditions, not tunable choices.
+          # Same bootstrap date draws for every candidate within a scenario.
+          for cost,rows in sorted(groups.items()):
+              unique={}
+              for meta,x in rows:
+                  # Only exact identical daily PnL paths are grouped for the statistic.
+                  key=x.tobytes()
+                  if key not in unique:unique[key]=[meta,x,[]]
+                  unique[key][2].append(meta["source"]+":"+meta["variant"])
+              pool=list(unique.values())
+              X=np.column_stack([x for _,x,_ in pool]);mu=X.mean(axis=0)
+              observed=float(mu.max());n=len(dates);reps=3000
+              for block in (7,30):
+                  ix=stationary_indices(n,block,reps,seed=20261129)
+                  # Bootstrap means with joint cross-model dependence and serial dependence.
+                  # White-style centered max-mean reality check, not Hansen SPA.
+                  means=np.empty((reps,X.shape[1]))
+                  for i in range(0,reps,50):
+                      means[i:i+50]=X[ix[i:i+50]].mean(axis=1)
+                  nullmax=(means-mu).max(axis=1)
+                  p=(1+int(np.sum(nullmax>=observed)))/(reps+1)
+                  best=int(np.argmax(mu))
+                  tests.append(dict(fee=cost[1],slippage=cost[0],block_days=block,replicates=reps,raw_models=len(rows),unique_pnl_paths=len(pool),best=pool[best][0],best_aliases=pool[best][2],global_reality_check_p=p,observed_best_net=float(mu[best]*n)))
+                  for j,(meta,x,aliases) in enumerate(pool):
+                      adjusted=(1+int(np.sum(nullmax>=mu[j])))/(reps+1)
+                      raw=(1+int(np.sum(means[:,j]-mu[j]>=mu[j])))/(reps+1)
+                      lo,hi=np.quantile(means[:,j]*n,[.025,.975])
+                      candidates.append(dict(**meta,aliases=aliases,block_days=block,unadjusted_p=raw,max_adjusted_p=adjusted,pointwise_bootstrap_net_ci=[float(lo),float(hi)]))
+              # Retrospective chronological selection: choose solely by 2024 net,
+              # inspect fixed winner in 2025. Not untouched because already researched.
+              cut=(dt.date(2025,1,1)-start).days
+              first=X[:cut].sum(axis=0);second=X[cut:].sum(axis=0)
+              j=int(np.argmax(first))
+              tests.append(dict(fee=cost[1],slippage=cost[0],test="retrospective_2024_select_2025_evaluate",selected=pool[j][0],train_net=float(first[j]),next_year_net=float(second[j])))
+          # Diagnose losses directly from stored settlement/entry ledgers; no added trading rules.
+          comparisons=[];loss_details=[]
+          for source in ("liquid","validation"):
+              p=root/source
+              summary=json.loads((p/"summary.json").read_text())
+              trades=json.loads((p/"trades.json").read_text())
+              for r in summary["variants"]:
+                  v=r["variant"]
+                  if not v.startswith("daily_condor_liquid_wing_har_iv_blend_"):continue
+                  rr=trades[v];c=collections.Counter();losses=[]
+                  for t in rr:
+                      if t["net"]>=0:continue
+                      full=t["full"];gross=t["gross"];loss=-t["net"]
+                      # Positive official short intrinsic payoff identifies breach of that short strike.
+                      breached=[]
+                      for i,a in t["exits"].items():
+                          sym,side=t["legs"][int(i)]
+                          if side==-1 and a[3]=="official_settlement" and a[1]>0:breached.append(sym.split("-")[0])
+                      kind="partial_execution" if not full else "fee_erased_gross_profit" if gross>=0 else "gross_trading_loss"
+                      c[kind]+=1
+                      if "P" in breached:c["short_put_settled_itm"]+=1
+                      if "C" in breached:c["short_call_settled_itm"]+=1
+                      item=dict(source=source,variant=v,day=t["day"],expiry=t["expiry"],full=full,category=kind,breached_short_sides=breached,net=t["net"],gross=gross,fees=t["fees"],widths=t["widths"],legs=t["legs"],filled=t["filled"],exits=t["exits"])
+                      loss_details.append(item);losses.append(loss)
+                  total=sum(losses)
+                  comparisons.append(dict(source=source,variant=v,positions=len(rr),losses=len(losses),gross=r["gross_usd"],fees=r["fees_usd"],net=r["net_usd"],loss_categories=dict(c),total_loss=total,largest_loss=max(losses,default=0),top3_loss_share=sum(sorted(losses,reverse=True)[:3])/total if total else None,full_net=sum(t["net"] for t in rr if t["full"]),partial_net=sum(t["net"] for t in rr if not t["full"])))
+          for name,data in (("strategy_universe",all_rows),("reality_check",tests),("candidate_inference",candidates),("loss_summary",comparisons),("loss_details",loss_details)):
+              (out/(name+".json")).write_text(json.dumps(data,indent=2))
+          for r in tests:print("REALITY_CHECK",json.dumps(r),flush=True)
+          for r in comparisons:print("LOSS_AUDIT",json.dumps(r),flush=True)
+          print("UNIVERSE",json.dumps(dict(raw=len(all_rows),unresolved=sum(r["unresolved"]>0 for r in all_rows),scenarios=len(groups))),flush=True)
+          (out/"limitations.json").write_text(json.dumps(["Restricted to three retrieved research rounds (308 nominal configurations), not every earlier experiment; selection correction is incomplete","White-style stationary bootstrap max of centered calendar-day net dollar means versus no trade, not a full Hansen SPA implementation","Missing data and no-signal days treated as zero observed execution PnL, not proof of zero opportunity or true profit","Fixed $100 reference and size; risk/margin not normalized across spread widths; no live bid/ask","Block lengths 7 and 30, 3000 draws, fixed seed are audit design assumptions, not tuned","2024-to-2025 retrospective split and 2026 loss attribution are diagnostic only, not fresh validation; no parameters changed"],indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: btc-options-selection-bias-audit
+          path: selection-audit/
+          retention-days: 14
