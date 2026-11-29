@@ -19,14 +19,16 @@ def load(path, month):
         unit="ms" if t.abs().median()>1e11 else "s"
         t=pd.to_datetime(t,unit=unit,utc=True)
     else: t=pd.to_datetime(d[col],utc=True)
-    d.index=pd.DatetimeIndex(t).tz_convert("Asia/Kolkata")
+    tz="UTC" if month.startswith("2025") else "Asia/Kolkata"
+    d.index=pd.DatetimeIndex(t).tz_convert(tz)
     d=d.sort_index()
-    start=pd.Timestamp(month,tz="Asia/Kolkata")
+    start=pd.Timestamp(month,tz=tz)
     end=start+pd.offsets.MonthBegin(1)
     expected=pd.date_range(start,end,freq="min",inclusive="left")
-    if not d.index.equals(expected):
+    if len(d.index)!=len(expected) or not (d.index==expected).all():
         print("SKIP incomplete",path,len(d),len(expected),flush=True)
         return None
+    d.index=d.index.tz_convert("Asia/Kolkata")
     d=d[["open","high","low","close","volume"]].astype(float)
     if not np.isfinite(d.to_numpy()).all() or (d[["open","high","low","close"]]<=0).any().any(): raise ValueError(path)
     return d
