@@ -11,7 +11,8 @@ from research_rsi14_80_20_2025 import TF,INSTRUMENT,dt,signal,Candle,IndicatorBo
 from research_rsi14_improvements_2025 import HOUR
 from btc_analysis.contracts import Instrument,AssetClass
 from numba import njit
-import research_rsi14_trade_management as tm
+from research_rsi14_trade_management import ratchet
+from research_rsi14_depth_stability import FEE,tighten
 import research_rsi_swing_quality_combinations as frozen
 INSTRUMENT=Instrument("delta_india","ETHUSD",AssetClass.CRYPTO_PERPETUAL,"USD","USD",D("0.05"),D("1"),D("0.01"))
 ROOT=Path("data/delta_india/ETHUSD/1m")
@@ -100,9 +101,9 @@ def execute_eth(O,H,L,C,atr,ST,LINE,i,d,be,trail_mult,style,mode,risk_points,act
         if trail_mult>0 and np.isfinite(atr[k]) and atr[k]>0:distance=math.ceil(trail_mult*atr[k]/tick)*tick
         mfe=max(mfe,d*(o-ep));mae=max(mae,-d*(o-ep))
         if d*(o-best)>0:best=o
-        stop=tm.b.tighten(stop,best,ep,d,be,False,lock)
+        stop=tighten(stop,best,ep,d,be,False,lock)
         if armed<0 and d*(o-act)>=0:armed=j
-        if armed>=0:stop=tm.ratchet(stop,best,d,distance,style,ST[k],LINE[k])
+        if armed>=0:stop=ratchet(stop,best,d,distance,style,ST[k],LINE[k])
         if d*(o-stop)<=0:return j,o,2 if armed>=0 else 3,stop,armed,mfe,mae,partial,part_j
         seq=(o,l,h,c) if c>o or (c==o and o-l<=h-o) else (o,h,l,c)
         for k2 in range(3):
@@ -115,9 +116,9 @@ def execute_eth(O,H,L,C,atr,ST,LINE,i,d,be,trail_mult,style,mode,risk_points,act
             elif d*(z-a)>0:
                 mfe=max(mfe,d*(z-ep))
                 if d*(z-best)>0:best=z
-                stop=tm.b.tighten(stop,best,ep,d,be,False,lock)
+                stop=tighten(stop,best,ep,d,be,False,lock)
                 if armed<0 and d*(z-act)>=0:armed=j
-                if armed>=0:stop=tm.ratchet(stop,best,d,distance,style,ST[k],LINE[k])
+                if armed>=0:stop=ratchet(stop,best,d,distance,style,ST[k],LINE[k])
     return len(O)-1,C[-1],4,stop,armed,mfe,mae,partial,part_j
 
 def replay_eth(bars,ind,cycles,start,end,flags,ST,LINE,snapshots,mode):
