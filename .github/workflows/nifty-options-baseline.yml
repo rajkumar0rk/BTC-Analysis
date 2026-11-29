@@ -1,0 +1,217 @@
+name: NIFTY options baseline research 2024-2025
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/nifty-options-baseline.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Install parquet and data tools
+        run: pip install pandas pyarrow huggingface_hub numpy
+      - name: Backtest fixed NIFTY option structures
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pandas as pd,numpy as np,datetime as dt,collections,json,pathlib,math,re,hashlib
+          from huggingface_hub import HfApi,hf_hub_download
+          repo="thetrademarkk/india-index-options-1m"
+          api=HfApi();revision=api.dataset_info(repo).sha
+          files=api.list_repo_files(repo,repo_type="dataset",revision=revision)
+          paths={dt.date.fromisoformat(p.split("/")[-1][:-8]):p for p in files if re.fullmatch(r"options/NIFTY/202[45]-\d\d-\d\d\.parquet",p)}
+          assert len(paths)>80,(len(paths),sorted(paths))
+          expiries=sorted(paths)
+          cutoff=dt.date(2026,1,1)
+          start=dt.date(2024,1,1)
+          def load(path):
+              p=hf_hub_download(repo,path,repo_type="dataset",revision=revision)
+              return pd.read_parquet(p)
+          def normalize(d):
+              req={"timestamp","open","high","low","close","volume"}
+              assert req<=set(d.columns),list(d.columns)
+              t=pd.to_datetime(d.timestamp,errors="raise")
+              if t.dt.tz is None:
+                  # Source declares IST. Reject ambiguous timezone rather than
+                  # silently reinterpret naive clock values.
+                  raise ValueError("Naive timestamps: inspect source timezone first")
+              d=d.assign(t=t.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None))
+              d=d[(d.t>=pd.Timestamp(start))&(d.t<pd.Timestamp(cutoff))].copy()
+              d["minute"]=d.t.astype("int64")//60_000_000_000
+              assert (d.t.dt.second==0).all()
+              for c in ("open","high","low","close","volume"):
+                  d[c]=pd.to_numeric(d[c],errors="raise")
+              return d
+          spot=normalize(load("index/NIFTY.parquet"))
+          assert not spot.t.duplicated().any()
+          spot=spot.set_index("minute",drop=False).sort_index()
+          def minute(day,hh,mm):
+              return int(pd.Timestamp(dt.datetime.combine(day,dt.time(hh,mm))).value//60_000_000_000)
+          days=sorted(set(spot.t.dt.date))
+          expected={};missing_expiry=[];gaps=[];special=[]
+          for d in days:
+              if d.weekday()>=5:
+                  special.append(str(d));continue
+              lo,hi=minute(d,9,15),minute(d,15,29)
+              n=int(spot.index.isin(range(lo,hi+1)).sum())
+              if n!=375:
+                  gaps.append(dict(day=str(d),minutes=n));continue
+              expiry=next((x for x in expiries if x>=d),None)
+              if expiry is None or (expiry-d).days>7:
+                  missing_expiry.append(str(d));continue
+              expected.setdefault(expiry,[]).append(d)
+          assert sum(map(len,expected.values()))>350,(len(days),gaps,missing_expiry)
+          print("DATASET",json.dumps(dict(revision=revision,expiry_files=len(expiries),spot_days=len(days),normal_sessions=sum(map(len,expected.values())),gaps=gaps,special_sessions=special,missing_near_expiry=missing_expiry)),flush=True)
+          # Historical weekly / monthly near-expiry lot schedule, 2024-2025.
+          def lot(expiry):
+              if expiry<=dt.date(2024,4,25):return 50
+              if expiry<dt.date(2025,1,2) or expiry==dt.date(2025,1,30):return 25
+              return 75
+          def fee(price,qty,side,day):
+              turnover=price*qty
+              exch=.0005 if day<dt.date(2024,4,1) else .000495 if day<dt.date(2024,10,1) else .0003503
+              stt=(.000625 if day<dt.date(2024,10,1) else .001) if side==-1 else 0
+              brokerage=20.;exchange=turnover*exch;ipft=turnover*.000005;sebi=turnover*.000001
+              gst=.18*(brokerage+exchange+ipft+sebi)
+              return brokerage+exchange+ipft+sebi+gst+turnover*(stt+(.00003 if side==1 else 0))
+          strategies=("long_straddle","short_straddle","long_strangle","short_strangle","iron_condor")
+          observed=[];coverage=[]
+          for expiry,dd in sorted(expected.items()):
+              raw=normalize(load(paths[expiry]))
+              assert {"strike","option_type","expiry"}<=set(raw.columns),list(raw.columns)
+              raw["kind"]=raw.option_type.astype(str).str.upper().replace({"CALL":"CE","PUT":"PE","C":"CE","P":"PE"})
+              assert set(raw.kind.unique())<={"CE","PE"},set(raw.kind.unique())
+              raw["strike"]=pd.to_numeric(raw.strike,errors="raise")
+              assert not raw.duplicated(["minute","kind","strike"]).any(),str(expiry)
+              raw=raw[(raw.t.dt.date<=expiry)&(raw.t.dt.time>=dt.time(9,15))&(raw.t.dt.time<=dt.time(15,29))]
+              books={}
+              for key,g in raw.groupby(["kind","strike"]):
+                  valid=g[(g.volume>0)&(g.open>0)&(g.close>0)&(g.high>=g[["open","close"]].max(axis=1))&(g.low<=g[["open","close"]].min(axis=1))&(g.low>=0)].sort_values("minute")
+                  if len(valid):
+                      books[(key[0],float(key[1]))]=(valid.minute.to_numpy(),valid.open.to_numpy(),valid.close.to_numpy())
+              def first(key,lo,hi):
+                  b=books.get(key)
+                  if b is None:return None
+                  i=np.searchsorted(b[0],lo)
+                  if i>=len(b[0]) or b[0][i]>hi:return None
+                  return int(b[0][i]),float(b[1][i])
+              def last(key,t):
+                  b=books.get(key)
+                  if b is None:return None
+                  i=np.searchsorted(b[0],t,side="right")-1
+                  if i<0 or b[0][i]<t-4:return None
+                  return float(b[2][i])
+              exp_end=minute(expiry,15,29)
+              for d in dd:
+                  t=minute(d,9,30);target=minute(d,15,0);close=minute(d,15,29)
+                  f=float(spot.loc[t-1,"close"])
+                  # Fixed listed 50-point grid, selected from known underlying and
+                  # prior option candles only. No future activity in selection.
+                  atm=50*math.floor(f/50+.5)
+                  ac=("CE",float(atm));ap=("PE",float(atm))
+                  c,p=last(ac,t-1),last(ap,t-1)
+                  em=c+p if c is not None and p is not None else None
+                  near_c=50*math.ceil((f+em)/50) if em else None
+                  near_p=50*math.floor((f-em)/50) if em else None
+                  wing=50*math.ceil(em/50) if em else None
+                  structures={"long_straddle":[(ac,1),(ap,1)],"short_straddle":[(ac,-1),(ap,-1)]}
+                  if em:
+                      sc=("CE",float(near_c));sp=("PE",float(near_p))
+                      structures.update(long_strangle=[(sc,1),(sp,1)],short_strangle=[(sc,-1),(sp,-1)],iron_condor=[(("CE",float(near_c+wing)),1),(("PE",float(near_p-wing)),1),(sc,-1),(sp,-1)])
+                  coverage.append(dict(day=str(d),expiry=str(expiry),atm=atm,spot=f,expected_move=em,lot=lot(expiry)))
+                  for name in strategies:
+                      rec=dict(day=str(d),expiry=str(expiry),strategy=name,lot=lot(expiry),status="missing_input",events=[],last_exit=None,full=False)
+                      observed.append(rec)
+                      legs=structures.get(name)
+                      if not legs or not em:continue
+                      assert len(set(k for k,s in legs))==len(legs)
+                      if any(last(k,t-1) is None for k,s in legs):
+                          rec["status"]="preentry_illiquid";continue
+                      # For condors, acquire both wings before opening shorts.
+                      # Sequential positive-volume 1m opens, no look-ahead.
+                      cur=t;filled=[]
+                      for key,side in legs:
+                          x=first(key,cur,t+9)
+                          if x is None:break
+                          ft,px=x;filled.append((key,side))
+                          rec["events"].append(dict(kind=key[0],strike=key[1],minute=ft,price=px,side=side,action="entry"))
+                          cur=ft+1
+                      if not filled:
+                          rec["status"]="no_fill";continue
+                      rec["full"]=len(filled)==len(legs)
+                      rec["status"]="full" if rec["full"] else "partial"
+                      xt=target if rec["full"] else t+10
+                      # Close short legs first, retain protective wings until
+                      # short legs have closed. Persistent order proxy, even overnight.
+                      cur=xt
+                      for key,side in sorted(filled,key=lambda x:x[1]):
+                          x=first(key,cur,exp_end)
+                          if x is not None:
+                              ft,px=x;action="exit"
+                          elif exp_end in spot.index:
+                              ft=exp_end+1
+                              settle=float(spot.loc[exp_end,"close"])
+                              px=max(0.,settle-key[1]) if key[0]=="CE" else max(0.,key[1]-settle)
+                              action="settlement_proxy"
+                          else:
+                              rec["status"]="unresolved";break
+                          rec["events"].append(dict(kind=key[0],strike=key[1],minute=ft,price=px,side=-side,action=action))
+                          cur=ft+1
+                      if rec["status"]!="unresolved":
+                          assert len(rec["events"])==2*len(filled)
+                          rec["last_exit"]=max(x["minute"] for x in rec["events"] if x["action"]!="entry")
+                          rec["overnight"]=rec["last_exit"]>close
+              print("EXPIRY",str(expiry),"days",len(dd),"contracts",len(books),flush=True)
+          out=pathlib.Path("nifty-options-results");out.mkdir()
+          summary=[];ledger=[];monthly=[]
+          months=[f"{y}-{m:02d}" for y in (2024,2025) for m in range(1,13)]
+          for name in strategies:
+              for slip in (0.,.01,.03):
+                  rr=[];counts=collections.Counter();busy=-1;halt=False;pnl={m:0. for m in months}
+                  for r in sorted(observed,key=lambda a:a["day"]):
+                      if r["strategy"]!=name:continue
+                      if halt:counts["halted"]+=1;continue
+                      d=dt.date.fromisoformat(r["day"])
+                      if minute(d,9,30)<=busy:counts["overlap_skip"]+=1;continue
+                      counts[r["status"]]+=1
+                      if r["status"]=="unresolved":halt=True;continue
+                      if r["status"] not in ("full","partial"):continue
+                      busy=r["last_exit"];qty=r["lot"];events=[]
+                      for e in r["events"]:
+                          side=e["side"];day=pd.Timestamp(e["minute"]*60_000_000_000).date()
+                          px=e["price"] if e["action"]=="settlement_proxy" else e["price"]*(1+slip*side)
+                          if e["action"]=="settlement_proxy":
+                              # Expiry exercise STT for long ITM legs, estimated
+                              # from final index minute rather than official settlement.
+                              cost=px*qty*.00125 if side==-1 else 0.
+                          else:cost=fee(px,qty,side,day)
+                          events.append(dict(**e,fill_price=px,cash=-side*px*qty,fee=cost))
+                      gross=sum(e["cash"] for e in events);fees=sum(e["fee"] for e in events);net=gross-fees
+                      m=pd.Timestamp(busy*60_000_000_000).strftime("%Y-%m");assert m in pnl
+                      pnl[m]+=net
+                      item=dict(strategy=name,slippage=slip,day=r["day"],expiry=r["expiry"],qty=qty,full=r["full"],overnight=r["overnight"],gross=gross,fees=fees,net=net,events=events,last_exit=busy)
+                      rr.append(item);ledger.append(item)
+                  gp=sum(r["net"] for r in rr if r["net"]>0);gl=-sum(r["net"] for r in rr if r["net"]<0)
+                  eq=peak=0.;dd=0.
+                  for r in rr:
+                      eq+=r["net"];peak=max(peak,eq);dd=max(dd,peak-eq)
+                  row=dict(strategy=name,slippage=slip,positions=len(rr),full=sum(r["full"] for r in rr),partial=sum(not r["full"] for r in rr),wins=sum(r["net"]>0 for r in rr),losses=sum(r["net"]<0 for r in rr),gross_inr=sum(r["gross"] for r in rr),fees_inr=sum(r["fees"] for r in rr),net_inr=sum(pnl.values()),pf=gp/gl if gl else None,positive_months=sum(x>1e-8 for x in pnl.values()),negative_months=sum(x< -1e-8 for x in pnl.values()),zero_months=sum(abs(x)<=1e-8 for x in pnl.values()),year2024_inr=sum(x for m,x in pnl.items() if m.startswith("2024")),year2025_inr=sum(x for m,x in pnl.items() if m.startswith("2025")),closed_pnl_dd_inr=dd,overnight_positions=sum(r["overnight"] for r in rr),settlement_proxy_positions=sum(any(e["action"]=="settlement_proxy" for e in r["events"]) for r in rr),accounting_complete=not halt,counts=dict(counts))
+                  assert sum(counts.values())==len(coverage)
+                  summary.append(row);print("NIFTY_RESULT",json.dumps(row),flush=True)
+                  monthly.extend(dict(strategy=name,slippage=slip,month=m,net_inr=x) for m,x in pnl.items())
+          assert len(summary)==15
+          diag=dict(dataset=repo,revision=revision,expiries=len(expected),sessions=len(coverage),spot_days=len(days),gaps=gaps,special_sessions=special,missing_near_expiry=missing_expiry,observations=len(observed))
+          print("NIFTY_COVERAGE",json.dumps(diag),flush=True)
+          for name,obj in (("summary",summary),("monthly",monthly),("ledger",ledger),("coverage",coverage),("coverage_summary",diag),("observed",observed)):
+              (out/(name+".json")).write_text(json.dumps(obj,indent=2))
+          (out/"limitations.json").write_text(json.dumps(["Educational noncommercial third-party dataset; verify against NSE and broker candles before relying. Exact revision recorded. 2024-2025 only, no 2026 option files downloaded; index file filtered immediately. Nearest available expiry file within seven days; missing expiries, omitted strikes, missing sessions may bias result. Observed complete weekday index sessions only; holiday/special sessions excluded, official trading calendar not yet cross-checked.","Fixed 09:30 IST signal using completed preentry minute, 15:00 exit instruction, nearest weekly/monthly expiry, ATM 50 point strike grid, strangle distance based on preentry ATM straddle premium and condor wing equal rounded premium distance. Not optimized, not exact HAR BTC strategy. No dynamic hedging.","Positive-volume actual candle open proxy, sequential entries/short-first exits; no bid-ask, depth, queue, guaranteed size or atomic fills. Partial abort, delayed exit, persistent residual positions until expiry, overlap prevention. Expiry fallback intrinsic value on final index minute, not verified official settlement; exercise STT model excludes other potential settlement charges. Unresolved accounting halts variant.","Historical lot sizes 50/25/75 based on published nearest weekly/monthly expiry rules; monthly January 30 2025 exception; contract master not verified. Upstox flat 20 brokerage, historical STT and approximate exchange/IPFT/SEBI/GST/stamp rates; daily tax rounding and actual contract notes not verified. No capital, SPAN margin or liquidation model. Absolute INR PnL and closed PnL drawdown only, not account returns. Naked short structures research benchmarks with substantial risk, not recommendations."],indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nifty-options-baseline-2024-2025
+          path: nifty-options-results/
+          retention-days: 14
