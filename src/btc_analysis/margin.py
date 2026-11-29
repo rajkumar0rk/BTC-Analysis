@@ -39,11 +39,16 @@ class MarginProfile:
                 "invalid funding interval")
         require(type(self.funding_anchor_epoch) is int,"invalid funding anchor")
         dec(self.preliquidation_buffer_points,"preliquidation buffer",nonnegative=True)
-        require(type(self.scalp_window_seconds) is int and self.scalp_window_seconds in (0,1800),"unsupported scalp window")
+        require(type(self.scalp_window_seconds) is int and self.scalp_window_seconds in (0,900,1800),"unsupported scalp window")
         if self.scalp_window_seconds:
             utc(self.scalp_effective_start);utc(self.scalp_effective_end)
             require(self.instrument.symbol in ("BTCUSD","ETHUSD") and self.scalp_effective_start<self.scalp_effective_end,"invalid offer interval/instrument")
         else:require(self.scalp_effective_start is None and self.scalp_effective_end is None,"disabled offer must have no dates")
+
+    def scalp_eligible(self,earliest,latest):
+        return bool(self.scalp_window_seconds and earliest is not None and
+                    self.scalp_effective_start<=earliest<=latest<self.scalp_effective_end and
+                    (latest-earliest).total_seconds()<=self.scalp_window_seconds)
 
     def initial_rate(self,leverage):
         return max(self.initial_rate_floor,D(1)/leverage)
