@@ -1,0 +1,21 @@
+name: VWAP frozen 2024 validation
+on:
+  push:
+    branches: [research/vwap-filter-202511]
+    paths: [scripts/research_vwap_frozen_2024.py, .github/workflows/research-vwap-frozen-2024.yml]
+permissions:
+  contents: read
+jobs:
+  validation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas
+      - run: python scripts/research_vwap_frozen_2024.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vwap-frozen-2024
+          path: analysis/vwap_filter_2024/
