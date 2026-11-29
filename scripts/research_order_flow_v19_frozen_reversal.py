@@ -1,0 +1,128 @@
+"""Round 19: frozen Round 18 large-impact reversal candidate.
+Fixed one-hour holding and signal schedule. One lot, $100, no compounding.
+No stop in baseline; separate inherited 0.5% stop sensitivity (not optimized).
+Open positions are never dropped at book gaps. Public funding proxy, not actual fills.
+Development only. No live orders. No liquidation engine or exchange mark-price stop.
+"""
+import argparse,collections,json,math
+from pathlib import Path
+import verified_replay_cache as cache
+from research_order_flow_v2 import NS,FEE,LOT,files,stamp,day,walk
+from research_order_flow_v12_frozen_validation import public_data,INTERVAL,CAP
+from research_order_flow_v18_persistent_impact import features,SCENARIOS,ofi
+
+HOLD=3600*NS
+STOP=.005
+START=100.
+def direction(rows):
+    f=features(rows,300)
+    return -f[0] if f is not None and f[1:]==(0,'ALIGNED_LARGE') else 0
+
+class Portfolio:
+    def __init__(self,scenario,stop,settlements):
+        l,self.slip,self.depth=scenario;self.lat=l*1000000;self.stop=stop;self.settlements=settlements
+        self.cash=START;self.peak=START;self.dd=0.;self.pos=None;self.pending=None;self.next_allowed=0
+        self.trades=[];self.count=collections.Counter();self.last=None;self.daily=collections.defaultdict(float)
+    def fill(self,d,b,a):return walk(a if d==1 else b,d*self.slip,self.depth)
+    def mark(self,eq):
+        self.peak=max(self.peak,eq);self.dd=max(self.dd,(self.peak-eq)/self.peak)
+    def gap(self):
+        if self.pending and self.pending[2]=='entry':
+            self.count['gap_cancelled_entries']+=1
+        self.pending=None
+        if self.pos:self.pos['gap']=True
+    def funding(self,t,mid):
+        q=self.pos
+        if q is None:return
+        while q['next_funding']<=t:
+            due=q['next_funding'];v=self.settlements.get(due)
+            if v is None:
+                q['funding']-=LOT*max(mid,q['entry'])*CAP;self.count['missing_funding']+=1
+            else:rate,index=v;q['funding']-=q['side']*LOT*index*rate
+            self.count['funding_events']+=1;q['next_funding']+=INTERVAL
+    def step(self,t,b,a,signal,hi):
+        mid=(b[0][0]+a[0][0])/2;self.last=(t,b[0][0],a[0][0])
+        self.funding(t,mid)
+        if self.pos and self.pos['gap'] and self.pending is None:
+            self.pending=(t+self.lat,-self.pos['side'],'gap_recovery')
+        if self.pending and t>=self.pending[0]:
+            due,d,why=self.pending;self.pending=None
+            if why=='entry' and t-due>5*NS:
+                self.count['entry_expired']+=1
+            else:
+                p=self.fill(d,b,a)
+                if p is None:
+                    self.count['unfilled_'+why]+=1
+                    if self.pos:self.pending=(t+self.lat,d,why)
+                elif why=='entry':
+                    if p*LOT*(1+FEE)<=self.cash:
+                        self.pos={'entry_ns':t,'side':d,'entry':p,'funding':0.,'next_funding':(t//INTERVAL+1)*INTERVAL,'gap':False,'mfe':0.,'mae':0.}
+                        self.count['entries']+=1
+                    else:self.count['insufficient_cash']+=1
+                elif self.pos:
+                    q=self.pos;gross=q['side']*(p-q['entry'])*LOT;fee=(q['entry']+p)*LOT*FEE;net=gross-fee+q['funding']
+                    self.cash+=net;self.mark(self.cash);self.daily[day(t)]+=net
+                    self.trades.append(dict(q,exit_ns=t,exit=p,reason=why,gross=gross,fee=fee,net=net,equity=self.cash))
+                    self.count['exit_'+why]+=1;self.pos=None
+        if self.pos:
+            q=self.pos;price=b[0][0] if q['side']==1 else a[0][0]
+            move=q['side']*(price/q['entry']-1)
+            q['mfe']=max(q['mfe'],move);q['mae']=min(q['mae'],move)
+            # Observed best quote less scenario slippage; fees for both legs.
+            px=price-q['side']*self.slip
+            self.mark(self.cash+q['side']*(px-q['entry'])*LOT-(px+q['entry'])*LOT*FEE+q['funding'])
+            if not self.pending:
+                why='gap_recovery' if q['gap'] else 'stop' if self.stop is not None and move<=-self.stop else 'timeout' if t>=q['entry_ns']+HOLD else None
+                if why:
+                    due=q['entry_ns']+HOLD+self.lat if why=='timeout' else t+self.lat
+                    self.pending=(due,-q['side'],why)
+        # Identical R18 per-cell scheduled observation cooldown. A gap recovery or
+        # stop cannot allow an earlier entry; even rejected signals consume schedule.
+        if signal and t>=self.next_allowed and t+HOLD+2*self.lat+10*NS<hi:
+            self.next_allowed=t+HOLD+15*NS;self.count['scheduled_signals']+=1
+            if self.pos or self.pending:self.count['busy_skips']+=1
+            else:self.pending=(t+self.lat,signal,'entry')
+    def report(self):
+        n=len(self.trades);win=sum(r['net']>0 for r in self.trades);loss=sum(r['net']<0 for r in self.trades)
+        gp=sum(max(0,r['net']) for r in self.trades);gl=-sum(min(0,r['net']) for r in self.trades)
+        return dict(strategy='FROZEN_HOLD' if self.stop is None else 'STOP_SENSITIVITY',stop_pct=None if self.stop is None else self.stop*100,latency_ms=self.lat/1e6,slippage_points=self.slip,depth_fraction=self.depth,starting_cash=START,ending_closed_equity=self.cash,closed_trades=n,wins=win,losses=loss,breakeven=n-win-loss,net_usd=self.cash-START,gross_usd=sum(r['gross'] for r in self.trades),fees_usd=sum(r['fee'] for r in self.trades),modeled_funding_usd=sum(r['funding'] for r in self.trades),profit_factor=gp/gl if gl else None,max_observed_dd_pct=self.dd*100,mean_mfe_pct=100*sum(r['mfe'] for r in self.trades)/n if n else None,mean_mae_pct=100*sum(r['mae'] for r in self.trades)/n if n else None,daily_closed_net=dict(self.daily),counts=dict(self.count),unresolved_position=self.pos,unresolved_pending=self.pending,complete_pnl=self.pos is None)
+def main():
+    p=argparse.ArgumentParser()
+    for key in ('archive','cache','output'):p.add_argument('--'+key,type=Path,required=True)
+    for key in ('start','end'):p.add_argument('--'+key,required=True)
+    args=p.parse_args();lo,hi=stamp(args.start),stamp(args.end)
+    primary,backup,rest=(files(args.archive,v,lo,hi) for v in ('delta','delta_backup','delta_rest'))
+    _,_,settlements,_=public_data(primary,backup,lo,hi)
+    sims=[Portfolio(sc,stop,settlements) for stop in (None,STOP) for sc in SCENARIOS]
+    stats=collections.Counter();coverage=collections.Counter();rows=collections.deque(maxlen=781)
+    prev=last=sample=None;flow=volume=signed=depth_sum=0.;depth_n=0
+    def reset():
+        nonlocal prev,last,sample,flow,volume,signed,depth_sum,depth_n
+        for sim in sims:sim.gap()
+        rows.clear();prev=last=sample=None;flow=volume=signed=depth_sum=0.;depth_n=0
+    for t,k,m in cache.events(args.cache,primary,backup,rest,lo,hi,stats):
+        if k=='boundary':reset();stats['boundaries']+=1;continue
+        if k=='trade':
+            if last is None:continue
+            try:q=float(m['s']);d=1 if m['r']=='t' else -1 if m['r']=='m' else 0
+            except (ValueError,TypeError,KeyError):continue
+            if d and math.isfinite(q) and q>0:volume+=q;signed+=d*q
+            continue
+        if k!='book':continue
+        if last is not None and t-last>5*NS:reset();stats['book_silences']+=1
+        b,a=m.levels();bp,bq=b[0];ap,aq=a[0];mid=(bp+ap)/2;cur=(bp,bq,ap,aq)
+        if prev is not None:flow+=ofi(prev,cur)
+        prev=cur;last=t;depth_sum+=(bq+aq)/2;depth_n+=1;sig=0
+        if sample is None:sample=t;flow=volume=signed=depth_sum=0.;depth_n=0
+        elif t-sample>=15*NS:
+            rows.append((t,mid,flow,depth_sum/depth_n if depth_n else 0.,signed,volume))
+            sample=t;flow=volume=signed=depth_sum=0.;depth_n=0;coverage[day(t)]+=1
+            if len(rows)>=9 and ap>bp and (ap-bp)/mid<=.0002:sig=direction(rows)
+        for sim in sims:
+            if sig or sim.pos or sim.pending:sim.step(t,b,a,sig,hi)
+    args.output.mkdir(parents=True,exist_ok=True)
+    results=[s.report() for s in sims]
+    for i,s in enumerate(sims):
+        (args.output/f'ledger-{i}.json').write_text(json.dumps(s.trades,indent=2))
+    (args.output/'summary.json').write_text(json.dumps({'window':[args.start,args.end],'scope':'development only; separate starting capital per period; modeled fills and funding; observed quote drawdown','coverage':dict(coverage),'stats':dict(stats),'funding_proxy_missing':sum(v is None for v in settlements.values()),'results':results},indent=2))
+if __name__=='__main__':main()
