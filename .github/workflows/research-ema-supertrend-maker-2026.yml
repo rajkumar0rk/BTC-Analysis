@@ -1,0 +1,64 @@
+name: BTC frozen Supertrend exits maker fee 2026
+on:
+  push:
+    branches: ['research/ema-pullback-supertrend-maker-2026']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6 numba==0.61.2
+      - run: |
+          cat > scripts/_frozen_supertrend_maker_2026.py <<'PY'
+          import json, math, csv
+          from pathlib import Path
+          import numpy as np
+          import research_independent_big_move_2024_2025 as base
+          import research_independent_big_move_mtf_2024_2025 as mtf
+          import research_independent_big_move_exits_2024_2025 as exits
+          import research_independent_big_move_risk_2024_2025 as risk
+          import research_ema_pullback_slow_exits_2024_2025 as slow
+          import research_frozen_ten_ema_pullback_oos_2026 as validation
+          slow.tests()
+          assert math.isclose(base.FEE,.00059)
+          out=Path('scratch/ema_supertrend_maker_2026');out.mkdir(parents=True,exist_ok=True)
+          results=[];ledgers=[]
+          expected={2024:[3386.069275,11913.76595,7463.269565],2025:[2075.100505,1460.195045,3429.646805]}
+          for year,start,end,reader,months in [(2024,base.data24.START,base.data24.END,base.data24.candles_2024,[f'2024-{m:02d}' for m in range(2,13)]),(2025,base.data25.START,base.data25.END,base.data25.candles,[f'2025-{m:02d}' for m in range(1,13)]),(2026,validation.START,validation.END,validation.candles26,validation.MONTHS)]:
+              bars=base.read_bars(reader,start,end);f=base.features(bars,15)
+              sig0=base.signals(f)['ema-pullback'];align=mtf.filters(bars)
+              h1=base.features(bars,60);f4=base.features(bars,240)
+              h4=np.where(f4['e20']>f4['e50'],1,np.where(f4['e20']<f4['e50'],-1,0)).astype(np.int8)
+              series={240:(exits.supertrend(f4),*slow.chandelier(f4))}
+              for idx,flt in enumerate(('none','4h','1h-4h')):
+                  sig=sig0 if flt=='none' else np.where(sig0==align[flt],sig0,0).astype(np.int8)
+                  original,ts=slow.replay(bars,f,sig,h1,h4,('4h-supertrend',240,1),'original',start,end,series)
+                  if year in expected:assert math.isclose(original['net'],expected[year][idx],abs_tol=1e-6),(year,flt,original['net'])
+                  ledgers.append(dict(year=year,filter=flt,trades=ts))
+                  for label,entry,exit in [('taker',.00059,.00059),('maker',.000236,.000236),('maker_entry_taker_exit',.000236,.00059)]:
+                      trades=[]
+                      for t in ts:
+                          fee=t['entry_price']*entry+t['exit_price']*exit
+                          net=t['gross_points']-fee
+                          trades.append(dict(t,fee_points=fee,net_points=net,net_R=net/t['initial_risk_points'],net_R_fee_inclusive=net/(t['initial_risk_points']+t['entry_price']*(entry+exit))))
+                      s=risk.risk_summary(trades,months)
+                      row=dict(year=year,filter=flt,fee_model=label,**{k:s[k] for k in ('trades','net','profit_factor','realized_drawdown_points','profitable_months','monthly_entry_attribution','win_rate')})
+                      results.append(row);print('RESULT',json.dumps(row,allow_nan=False),flush=True)
+          (out/'results.json').write_text(json.dumps(results,indent=2,allow_nan=False))
+          (out/'ledgers.json').write_text(json.dumps(ledgers,allow_nan=False))
+          PY
+          python scripts/_frozen_supertrend_maker_2026.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ema-supertrend-maker-2026
+          path: scratch/ema_supertrend_maker_2026/
+          if-no-files-found: error
