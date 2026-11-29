@@ -90,3 +90,73 @@ pd.DataFrame(orders).to_csv(OUT/"orders.csv",index=False)
 summary=dict(model="quant_arena_trend11_kama_default",source="https://quantarenas.com/code/trend-11-kaufman-adaptive-moving-average/",net_return_pct=100*(cash/100-1),max_dd_pct=100*maxdd,positive_months=int((monthly.net_return_pct>1e-9).sum()),negative_months=int((monthly.net_return_pct< -1e-9).sum()),flat_months=int((monthly.net_return_pct.abs()<=1e-9).sum()),roundtrips=len(tr),orders=len(orders),pf=(gross_win/gross_loss if gross_loss else None),gross_win=gross_win,gross_loss=gross_loss,total_fees=sum(o["fee"] for o in orders),final_nav=cash,source_missing_minutes=quality.get("missing_minutes"),fee_per_side=fee,slippage_points=0,funding="UNMODELED",source_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),caveat="Original long/cash signal, but Delta India futures fee-aware 1m execution is an adaptation; no 2024 warmup")
 (OUT/"summary.json").write_text(json.dumps(summary,indent=2))
 print("KAMA_COMPLETE",json.dumps(summary))
+
+# TF-KAMA-001 variants: independent H4 persistence, risk-matched ATR exits.
+# Predeclared grid: ER floor 0/.25/.4, trail 2/3/4 ATR; initial stop 2 ATR.
+from itertools import product
+bars=f.resample("4h",label="right",closed="left").agg(open=("open","first"),high=("high","max"),low=("low","min"),close=("close","last"),n=("close","size"))
+bars=bars[bars.n==240].copy()
+cc=bars.close
+er=(cc.diff(10).abs()/cc.diff().abs().rolling(10).sum()).fillna(0)
+kk=np.full(len(cc),np.nan); kk[9]=cc.iloc[9]
+for i in range(10,len(cc)):
+    kk[i]=kk[i-1]+(er.iloc[i]*(2/3-2/31)+2/31)**2*(cc.iloc[i]-kk[i-1])
+atr=pd.concat([bars.high-bars.low,(bars.high-cc.shift()).abs(),(bars.low-cc.shift()).abs()],axis=1).max(axis=1).ewm(alpha=1/14,adjust=False,min_periods=14).mean()
+slope=pd.Series(kk,index=bars.index).diff(5)
+ev={t:(int(np.sign(slope.loc[t])) if (cc.loc[t]-kk[i])*slope.loc[t]>0 else 0,float(er.loc[t]),float(atr.loc[t])) for i,t in enumerate(bars.index) if i>=15}
+times=f.index
+oo,hh,ll,cl=f[["open","high","low","close"]].to_numpy().T
+events_i={i:ev[t] for i,t in enumerate(times) if t in ev}
+month_keys=times.tz_convert("Asia/Kolkata").strftime("%Y-%m").to_numpy()
+rows=[]
+for floor,trail in product([0,.25,.4],[2,3,4]):
+    tag=f"ER{floor}_ATR{trail}"
+    nav=100.; q=0.; side=0; stop=0.; entry=0.; ef=0.; extreme=0.; peak=100.; dd=0.; wickdd=0.; ledger=[]; marks={}; exposure=0; armed=True; prev=0
+    for i,(o,h,l,c) in enumerate(zip(oo,hh,ll,cl)):
+        event=events_i.get(i)
+        exit_price=None
+        if event:
+            direction,eff,a=event
+            if direction!=prev: armed=True
+            prev=direction
+            if side and direction!=side: exit_price=o
+            if side and exit_price is None:
+                stop=max(stop,extreme-trail*a) if side==1 else min(stop,extreme+trail*a)
+        if side and exit_price is None:
+            if side==1 and l<=stop: exit_price=min(o,stop)
+            if side==-1 and h>=stop: exit_price=max(o,stop)
+        if side and exit_price is not None:
+            pnl=side*q*(exit_price-entry)-ef-q*exit_price*fee
+            nav+=pnl
+            ledger.append(dict(exit=str(times[i]),net_pnl=pnl,fees=ef+q*exit_price*fee))
+            side=0; q=0; armed=False
+        elif not side and event and armed and direction and eff>=floor and np.isfinite(a) and a>0:
+            side=direction; entry=o; stop=o-side*2*a; extreme=o
+            q=min(nav*.01/(2*a+fee*(o+stop)),nav/(o*(1+fee)))
+            ef=q*o*fee
+            armed=False
+            if (side==1 and l<=stop) or (side==-1 and h>=stop):
+                pnl=side*q*(stop-entry)-ef-q*stop*fee
+                nav+=pnl; ledger.append(dict(exit=str(times[i]),net_pnl=pnl,fees=ef+q*stop*fee)); side=0;q=0
+        if side:
+            exposure+=1
+            extreme=max(extreme,h) if side==1 else min(extreme,l)
+        mark=nav+side*q*(c-entry)-(ef+q*c*fee if side else 0)
+        adverse=nav+side*q*((l if side==1 else h)-entry)-(ef+q*(l if side==1 else h)*fee if side else 0)
+        wickdd=max(wickdd,1-adverse/peak)
+        peak=max(peak,mark); dd=max(dd,1-mark/peak)
+        marks[month_keys[i]]=mark
+    if side:
+        pnl=side*q*(cl[-1]-entry)-ef-q*cl[-1]*fee
+        nav+=pnl; ledger.append(dict(exit=str(times[-1]),net_pnl=pnl,fees=ef+q*cl[-1]*fee))
+    marks[month_keys[-1]]=nav
+    tr=pd.DataFrame(ledger,columns=["exit","net_pnl","fees"])
+    assert abs(100+tr.net_pnl.sum()-nav)<1e-7
+    mm=pd.Series(marks); returns=100*(mm/mm.shift().fillna(100)-1)
+    loss=-tr.net_pnl.clip(upper=0).sum()
+    row=dict(id=tag,net_pct=nav-100,pf=tr.net_pnl.clip(lower=0).sum()/loss if loss else None,trades=len(tr),positive_months=int((returns>1e-9).sum()),negative_months=int((returns< -1e-9).sum()),flat_months=int((returns.abs()<=1e-9).sum()),worst_month=returns.min(),close_dd=100*dd,wick_dd_lower_bound=100*wickdd,fees=tr.fees.sum(),exposure=exposure/len(f),funding="UNMODELED")
+    rows.append(row)
+    tr.to_csv(OUT/(tag+"_trades.csv"),index=False)
+    returns.to_csv(OUT/(tag+"_monthly.csv"))
+pd.DataFrame(rows).to_csv(OUT/"h4_variant_summary.csv",index=False)
+print(pd.DataFrame(rows).to_string(index=False))
