@@ -121,7 +121,7 @@ jobs:
               assert len(body)<=20_000_000
               master=json.loads(gzip.decompress(body) if body[:2]==b"\x1f\x8b" else body)
               matches=[x for x in master if x.get("instrument_key")==key]
-              print("CHART_KEY_MASTER",json.dumps(dict(matches=len(matches),goldpetal=any(x.get("underlying_symbol")=="GOLDPETAL" for x in matches),futures=any(x.get("instrument_type")=="FUT" for x in matches),contracts=[{k:x.get(k) for k in ("instrument_key","trading_symbol","underlying_symbol","expiry","instrument_type")} for x in matches]))),flush=True)
+              print("CHART_KEY_MASTER",json.dumps(dict(matches=len(matches),goldpetal=any(x.get("underlying_symbol")=="GOLDPETAL" for x in matches),futures=any(x.get("instrument_type")=="FUT" for x in matches),contracts=[{k:x.get(k) for k in ("instrument_key","trading_symbol","underlying_symbol","expiry","instrument_type")} for x in matches])),flush=True)
           except Exception as e:print("CHART_KEY_MASTER",json.dumps(dict(error=type(e).__name__)),flush=True)
           if first is None:
               # Supplied timestamp is on Sunday. Make one bounded request for
