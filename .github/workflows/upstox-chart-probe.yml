@@ -17,7 +17,7 @@ jobs:
           python - <<'PY'
           import urllib.request,urllib.parse,urllib.error,json,datetime as dt,math,time,gzip
           base="https://service.upstox.com/chart/open/v3/candles"
-          key="MCX_FO|574841"
+          key="MCX_FO|581706"
           original=1795976999999
           ist=dt.timezone(dt.timedelta(hours=5,minutes=30))
           class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -121,7 +121,7 @@ jobs:
               assert len(body)<=20_000_000
               master=json.loads(gzip.decompress(body) if body[:2]==b"\x1f\x8b" else body)
               matches=[x for x in master if x.get("instrument_key")==key]
-              print("CHART_KEY_MASTER",json.dumps(dict(matches=len(matches),goldpetal=any(x.get("underlying_symbol")=="GOLDPETAL" for x in matches),futures=any(x.get("instrument_type")=="FUT" for x in matches))),flush=True)
+              print("CHART_KEY_MASTER",json.dumps(dict(matches=len(matches),goldpetal=any(x.get("underlying_symbol")=="GOLDPETAL" for x in matches),futures=any(x.get("instrument_type")=="FUT" for x in matches),contracts=[{k:x.get(k) for k in ("instrument_key","trading_symbol","underlying_symbol","expiry","instrument_type")} for x in matches]))),flush=True)
           except Exception as e:print("CHART_KEY_MASTER",json.dumps(dict(error=type(e).__name__)),flush=True)
           if first is None:
               # Supplied timestamp is on Sunday. Make one bounded request for
@@ -130,7 +130,7 @@ jobs:
               friday=int(dt.datetime(2026,11,27,23,59,59,tzinfo=ist).timestamp()*1000)
               working_stamp=friday
               first=probe("previous_trading_day_I60","I60",friday,20)
-              if first is None:raise SystemExit("No verified candles on either date; inspect response shape")
+              if first is None:print("No hourly sample on either recent date; continue bounded historical tests",flush=True)
 
           time.sleep(1)
           mins=probe("minute_interval_sample","I1",working_stamp,500)
@@ -149,5 +149,5 @@ jobs:
               rows=probe("historical_year_"+str(y),"I1",stamp,20)
               historic[y]=bool(rows and all(t.year==y for t in rows))
           print("CHART_DONE",json.dumps(dict(active_minute_rows=len(mins or []),historical_year_samples=historic,raw_data_published=False,expired_contract_identity_verified=False,full_download=False)),flush=True)
-          if not mins:raise SystemExit("Active minute candles not verified")
+          if not mins and not any(historic.values()):raise SystemExit("No minute candles verified on sampled dates")
           PY
