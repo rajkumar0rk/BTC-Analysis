@@ -1,0 +1,108 @@
+name: Archived MCX keys and direct expired candle probe
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/upstox-expired-key-direct.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify expired candle API and historical master availability
+        env:
+          UPSTOX_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os,json,urllib.request,urllib.parse,urllib.error,gzip,datetime as dt,re,math,time
+          token=os.environ["UPSTOX_TOKEN"]
+          assert token
+          ist=dt.timezone(dt.timedelta(hours=5,minutes=30))
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(url,auth=False):
+              headers={"Accept":"application/json","User-Agent":"upstox-history-research/1.0","Content-Type":"application/json"}
+              if auth:
+                  assert url.startswith("https://api.upstox.com/")
+                  headers["Authorization"]="Bearer "+token
+              try:
+                  with opener.open(urllib.request.Request(url,headers=headers),timeout=20) as r:
+                      b=r.read(25_000_001)
+                      assert len(b)<=25_000_000
+                      if b[:2]==b"\x1f\x8b":b=gzip.decompress(b)
+                      assert len(b)<=100_000_000
+                      return r.status,json.loads(b)
+              except urllib.error.HTTPError as e:
+                  try:j=json.loads(e.read())
+                  except Exception:j={}
+                  codes=[v for x in j.get("errors",[]) if isinstance(x,dict) for v in [x.get("errorCode")] if isinstance(v,str) and re.fullmatch(r"UDAPI\d+",v)]
+                  return e.code,{"codes":codes}
+              except Exception:return 0,{}
+          base="https://api.upstox.com"
+          def expired_probe(label,key,day):
+              enc=urllib.parse.quote(key,safe="")
+              code,j=get(base+f"/v2/expired-instruments/historical-candle/{enc}/1minute/{day}/{day}",True)
+              rows=j.get("data",{}).get("candles",[]) if code==200 and isinstance(j.get("data"),dict) else []
+              seen=set();valid=bool(rows)
+              for c in rows:
+                  try:
+                      t=dt.datetime.fromisoformat(c[0])
+                      assert t.tzinfo and t.astimezone(ist).date().isoformat()==day and t.second==0 and t.microsecond==0 and t not in seen
+                      o,h,l,cl,v,oi=map(float,c[1:7])
+                      assert all(map(math.isfinite,(o,h,l,cl,v,oi))) and 0<l<=min(o,cl)<=max(o,cl)<=h and v>=0 and oi>=0
+                      seen.add(t)
+                  except Exception:valid=False;break
+              print("EXPIRED_DIRECT",json.dumps(dict(test=label,day=day,status=code,codes=j.get("codes",[]),rows=len(rows),valid=valid)),flush=True)
+              if code in (401,403,429):raise SystemExit("API denied or rate limited; stop")
+              return valid
+          # Confirm actual expired candle permission using a resolved NSE key.
+          query=urllib.parse.urlencode(dict(instrument_key="NSE_INDEX|Nifty 50",expiry_date="2025-01-30"))
+          code,j=get(base+"/v2/expired-instruments/future/contract?"+query,True)
+          records=j.get("data",[]) if code==200 else []
+          keys=[x["instrument_key"] for x in records if isinstance(x,dict) and re.fullmatch(r"NSE_FO\|[\w\d\-]+\|30-01-2025",str(x.get("instrument_key","")))]
+          print("NSE_EXPIRED_KEY",json.dumps(dict(status=code,exact_matches=len(keys))),flush=True)
+          if code in (401,403,429):raise SystemExit("API denied or rate limited; stop")
+          if len(keys)==1:expired_probe("NSE_expired_control",keys[0],"2025-01-29")
+          # Query a public archive for original Upstox masters; never invent keys.
+          master="https://assets.upstox.com/market-quote/instruments/exchange/MCX.json.gz"
+          resolved=set();valid=0
+          for target in ("20240615","20250615","20251215"):
+              url="https://archive.org/wayback/available?"+urllib.parse.urlencode(dict(url=master,timestamp=target))
+              code,j=get(url)
+              closest=j.get("archived_snapshots",{}).get("closest",{})
+              stamp=str(closest.get("timestamp",""))
+              print("ARCHIVE_LOOKUP",json.dumps(dict(target=target,status=code,available=bool(closest.get("available")),snapshot=stamp if re.fullmatch(r"\d{14}",stamp) else None)),flush=True)
+              if code in (401,403,429):break
+              if not closest.get("available") or not re.fullmatch(r"\d{14}",stamp) or stamp[:4]!=target[:4]:continue
+              # Use the public replay of this exact captured source, never an authenticated session.
+              archive_url=f"https://web.archive.org/web/{stamp}id_/{master}"
+              code,data=get(archive_url)
+              print("MASTER_REPLAY",json.dumps(dict(status=code,list_response=isinstance(data,list))),flush=True)
+              if code in (401,403,429):break
+              if not isinstance(data,list):continue
+              day=dt.datetime.strptime(stamp[:8],"%Y%m%d").date()
+              for x in data:
+                  if not isinstance(x,dict) or x.get("segment")!="MCX_FO" or x.get("instrument_type")!="FUT" or x.get("underlying_symbol")!="GOLDPETAL":continue
+                  key=x.get("instrument_key","")
+                  if not re.fullmatch(r"MCX_FO\|\d+",key):continue
+                  try:
+                      e=dt.datetime.fromtimestamp(float(x["expiry"])/1000,ist).date() if isinstance(x["expiry"],(int,float)) else dt.date.fromisoformat(str(x["expiry"])[:10])
+                  except Exception:continue
+                  if not day<=e<dt.date(2026,11,30):continue
+                  k=key+"|"+e.strftime("%d-%m-%Y")
+                  if k in resolved:continue
+                  resolved.add(k)
+                  # Select a weekday while the contract was listed; sample only.
+                  d=day
+                  while d.weekday()>=5:d+=dt.timedelta(days=1)
+                  if d>e or d.year not in (2024,2025):continue
+                  time.sleep(1)
+                  valid+=int(expired_probe("archived_GOLDPETAL",k,d.isoformat()))
+                  if len(resolved)>=6:break
+              if len(resolved)>=6:break
+              time.sleep(1)
+          print("ARCHIVED_KEY_RESULT",json.dumps(dict(resolved=len(resolved),valid_samples=valid,raw_data_published=False)),flush=True)
+          PY
