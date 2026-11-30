@@ -23,7 +23,7 @@ jobs:
           UPSTOX_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
         run: |
           python - <<'PY'
-          import os,csv,datetime as dt,json,urllib.request,urllib.parse,urllib.error,time,re,math,gzip
+          import os,csv,datetime as dt,json,urllib.request,urllib.parse,urllib.error,time,re,math,gzip,io
           ist=dt.timezone(dt.timedelta(hours=5,minutes=30))
           token=os.environ.get("UPSTOX_TOKEN")
           assert token,"Missing configured analytics token"
@@ -61,12 +61,30 @@ jobs:
           chart="https://service.upstox.com/chart/open/v3/candles"
           resolved=0;sample_pass=0;failures=0
           # Known active symbol is a positive control for the documented search.
-          status,j=get(base,dict(query="GOLDPETAL",exchanges="MCX",segments="FO",instrument_types="FUT",records=30),auth=True)
+          status,j=get(base,dict(query="GOLDPETAL",exchanges="MCX",segments="COMM",instrument_types="FUT",records=30),auth=True)
           print("SEARCH_CONTROL",json.dumps(dict(status=status,records=len(j.get("data",[])) if isinstance(j.get("data"),list) else 0)),flush=True)
           if status in (401,403,429):raise SystemExit("Search access denied or rate limited; stop")
+          # Inspect original daily archive for an exchange identifier; a
+          # numeric exchange token is NOT assumed to be an Upstox key.
+          archive_ids={}
+          for day in ("2024-01-02","2024-07-08","2025-01-02","2025-12-30"):
+              params=dict(date=day,symbol="GOLDPETAL",instr="FUTCOM",format="csv",limit=100000)
+              url="https://mtf.trading/api/v1/mcx?"+urllib.parse.urlencode(params)
+              try:
+                  with opener.open(urllib.request.Request(url,headers={"User-Agent":"upstox-history-research/1.0"}),timeout=20) as resp:
+                      body=resp.read(5_000_001)
+                  assert len(body)<=5_000_000
+                  reader=csv.DictReader(io.StringIO(body.decode("utf-8-sig")))
+                  fields=reader.fieldnames or []
+                  cols={re.sub(r"[^a-z0-9]","",k.lower()):k for k in fields}
+                  idfield=cols.get("fininstrmid")
+                  records=list(reader)
+                  print("ARCHIVE_ID_CHECK",json.dumps(dict(day=day,fields=fields,rows=len(records),exchange_id_field=bool(idfield),nonempty_ids=sum(bool(x.get(idfield,"").strip()) for x in records) if idfield else 0)),flush=True)
+              except Exception as e:print("ARCHIVE_ID_CHECK",json.dumps(dict(day=day,error=type(e).__name__)),flush=True)
+              time.sleep(1)
           for expiry in expiries:
               time.sleep(1)
-              status,j=get(base,dict(query="GOLDPETAL",exchanges="MCX",segments="FO",instrument_types="FUT",expiry=expiry,records=30),auth=True)
+              status,j=get(base,dict(query="GOLDPETAL",exchanges="MCX",segments="COMM",instrument_types="FUT",expiry=expiry,records=30),auth=True)
               if status in (401,403,429):raise SystemExit("Search access denied or rate limited; stop")
               rec=j.get("data",[])
               keys=matches(rec,expiry) if status==200 and isinstance(rec,list) else set()
