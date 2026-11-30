@@ -1,0 +1,69 @@
+name: Upstox V3 direct Gold Petal history test
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/upstox-goldpetal-v3-direct.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Test direct V3 historical candles
+        env:
+          UPSTOX_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os,json,urllib.request,urllib.parse,urllib.error,datetime as dt,math,time,re,gzip
+          token=os.environ["UPSTOX_TOKEN"]
+          assert token,"Missing token"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(url,auth=True):
+              headers={"Accept":"application/json","Content-Type":"application/json","User-Agent":"upstox-history-research/1.0"}
+              if auth:headers["Authorization"]="Bearer "+token
+              try:
+                  with opener.open(urllib.request.Request(url,headers=headers),timeout=25) as r:
+                      b=r.read(20_000_001)
+                      assert len(b)<=20_000_000
+                      return r.status,json.loads(gzip.decompress(b) if b[:2]==b"\x1f\x8b" else b)
+              except urllib.error.HTTPError as e:
+                  try:j=json.loads(e.read())
+                  except Exception:j={}
+                  codes=[v for x in j.get("errors",[]) if isinstance(x,dict) for v in [x.get("errorCode")] if isinstance(v,str) and re.fullmatch(r"UDAPI\d+",v)]
+                  return e.code,{"codes":codes}
+              except Exception:return 0,{}
+          key="MCX_FO|574841"
+          status,master=get("https://assets.upstox.com/market-quote/instruments/exchange/MCX.json.gz",False)
+          matches=[x for x in master if x.get("instrument_key")==key and x.get("underlying_symbol")=="GOLDPETAL" and x.get("instrument_type")=="FUT"] if isinstance(master,list) else []
+          print("MASTER_CHECK",json.dumps(dict(status=status,matched=len(matches),expiry=matches[0].get("expiry") if len(matches)==1 else None)),flush=True)
+          def test(label,key,start,end):
+              enc=urllib.parse.quote(key,safe="")
+              status,j=get(f"https://api.upstox.com/v3/historical-candle/{enc}/minutes/1/{end}/{start}")
+              candles=j.get("data",{}).get("candles",[]) if status==200 and isinstance(j.get("data"),dict) else []
+              ts=set();valid=bool(candles);ist=dt.timezone(dt.timedelta(hours=5,minutes=30))
+              for c in candles:
+                  try:
+                      t=dt.datetime.fromisoformat(c[0]).astimezone(ist)
+                      o,h,l,cl,v,oi=map(float,c[1:7])
+                      assert dt.date.fromisoformat(start)<=t.date()<=dt.date.fromisoformat(end) and t.second==0 and t.microsecond==0 and t not in ts
+                      assert all(map(math.isfinite,(o,h,l,cl,v,oi))) and 0<l<=min(o,cl)<=max(o,cl)<=h and v>=0 and oi>=0
+                      ts.add(t)
+                  except Exception:valid=False;break
+              print("V3_TEST",json.dumps(dict(test=label,start=start,end=end,status=status,codes=j.get("codes",[]),rows=len(candles),valid=valid,first=min(ts).isoformat() if ts else None,last=max(ts).isoformat() if ts else None)),flush=True)
+              if status in (401,403,429):raise SystemExit("Authentication/access/rate restriction; stop")
+              time.sleep(1)
+              return valid
+          control=test("NSE_control","NSE_INDEX|Nifty 50","2025-01-02","2025-01-02")
+          recent=test("goldpetal_recent",key,"2026-11-27","2026-11-27")
+          hist={}
+          for year in (2024,2025):
+              for month,end in (("01","31"),("06","30"),("12","31")):
+                  hist[f"{year}-{month}"]=test(f"goldpetal_{year}_{month}",key,f"{year}-{month}-01",f"{year}-{month}-{end}")
+          print("V3_RESULT",json.dumps(dict(control=control,recent=recent,historical_samples=hist,raw_data_published=False,full_download=False,expired_identity_verified=False)),flush=True)
+          # Empty historical responses are a legitimate diagnostic result.
+          if not control:raise SystemExit("Ordinary historical control failed")
+          PY
