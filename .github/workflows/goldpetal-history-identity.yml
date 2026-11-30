@@ -64,6 +64,29 @@ jobs:
           status,j=get(base,dict(query="GOLDPETAL",exchanges="MCX",segments="COMM",instrument_types="FUT",records=30),auth=True)
           print("SEARCH_CONTROL",json.dumps(dict(status=status,records=len(j.get("data",[])) if isinstance(j.get("data"),list) else 0)),flush=True)
           if status in (401,403,429):raise SystemExit("Search access denied or rate limited; stop")
+          # Compare relative expiry keywords to known active and historical dates.
+          filters=["current_week","this_week","near_week","weekly","next_week","far_week","current_month","this_month","near_month","monthly","next_month","far_month", "2025-10-31","2025-11-28","2025-10-31,2025-11-28"]
+          if status==200 and isinstance(j.get("data"),list):
+              active_dates=sorted({expiry_date(x.get("expiry")) for x in j["data"] if isinstance(x,dict) and expiry_date(x.get("expiry"))})
+              filters+=active_dates[:1]
+          for f in filters:
+              time.sleep(1)
+              code,result=get(base,dict(query="GOLDPETAL",exchanges="MCX",segments="COMM",instrument_types="FUT",expiry=f,page_number=1,records=30),auth=True)
+              if code in (401,403,429):raise SystemExit("Search access denied or rate limited; stop")
+              rec=result.get("data",[])
+              rec=rec if isinstance(rec,list) else []
+              dates=sorted({expiry_date(x.get("expiry")) for x in rec if isinstance(x,dict) and expiry_date(x.get("expiry"))})
+              old=[d for d in dates if d<"2026-11-30"]
+              print("EXPIRY_FILTER_TEST",json.dumps(dict(filter=f,status=code,records=len(rec),returned_expiries=dates,historical_expiries=old)),flush=True)
+          # Free-text search is separately documented, so compare with no expiry filter.
+          for q in ("GOLDPETAL FUT 31 OCT 25","GOLDPETAL 28 Nov 2025"):
+              time.sleep(1)
+              code,result=get(base,dict(query=q,exchanges="MCX",segments="COMM",instrument_types="FUT",page_number=1,records=30),auth=True)
+              if code in (401,403,429):raise SystemExit("Search access denied or rate limited; stop")
+              rec=result.get("data",[])
+              rec=rec if isinstance(rec,list) else []
+              dates=sorted({expiry_date(x.get("expiry")) for x in rec if isinstance(x,dict) and expiry_date(x.get("expiry"))})
+              print("EXPIRY_TEXT_TEST",json.dumps(dict(query=q,status=code,records=len(rec),returned_expiries=dates)),flush=True)
           # Inspect original daily archive for an exchange identifier; a
           # numeric exchange token is NOT assumed to be an Upstox key.
           archive_ids={}
