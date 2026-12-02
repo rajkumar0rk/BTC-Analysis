@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 from numba import njit
 import research_st_first_touch_rsi_exit_grid as eg
+from research_st_first_touch_rsi_exit_grid import distance
 from research_st_first_touch_rsi_profit_protection import run as original_run, tighten, PROTECTIONS, PARAMS
 from research_st_first_touch_rsi_reconstruction import FILTERS,FEE,NOTIONAL
 from research_st_first_touch_multiyear import prepare_year,default
