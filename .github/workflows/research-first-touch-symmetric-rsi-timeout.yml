@@ -1,0 +1,43 @@
+name: Research first-touch symmetric RSI timeout
+on:
+  push:
+    branches: [research/st-first-touch-rsi-replay-20261202]
+    paths:
+      - .github/workflows/research-first-touch-symmetric-rsi-timeout.yml
+      - scripts/research_first_touch_symmetric_rsi_timeout.py
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        symbol: [BTCUSD, ETHUSD]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/research_st_first_touch_rsi_reconstruction.py
+            scripts/research_st_first_touch_rsi_exit_grid.py
+            scripts/research_st_first_touch_rsi_profit_protection.py
+            scripts/research_st_first_touch_multiyear.py
+            scripts/research_first_touch_asymmetric_rsi.py
+            scripts/research_first_touch_symmetric_rsi_timeout.py
+            data/delta_india/${{ matrix.symbol }}/1m
+            data/delta_india/${{ matrix.symbol }}/2024_verified_archive
+            data/delta_india/2024_recovery_candidates/${{ matrix.symbol }}
+          sparse-checkout-cone-mode: false
+          lfs: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy pandas numba
+      - run: python scripts/research_first_touch_symmetric_rsi_timeout.py "${{ matrix.symbol }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: first-touch-symmetric-rsi-timeout-${{ matrix.symbol }}
+          path: analysis/first_touch_symmetric_rsi_timeout/${{ matrix.symbol }}/
