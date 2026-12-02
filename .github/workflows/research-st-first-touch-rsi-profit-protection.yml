@@ -1,0 +1,35 @@
+name: Research first-touch RSI profit protection
+on:
+  push:
+    branches: [research/st-first-touch-rsi-replay-20261202]
+    paths:
+      - .github/workflows/research-st-first-touch-rsi-profit-protection.yml
+      - scripts/research_st_first_touch_rsi_profit_protection.py
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/research_st_first_touch_rsi_reconstruction.py
+            scripts/research_st_first_touch_rsi_exit_grid.py
+            scripts/research_st_first_touch_rsi_profit_protection.py
+            data/delta_india/BTCUSD/1m
+            data/delta_india/ETHUSD/1m
+          sparse-checkout-cone-mode: false
+          lfs: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy pandas numba
+      - run: python scripts/research_st_first_touch_rsi_profit_protection.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: first-touch-rsi-profit-protection-2025
+          path: analysis/st_first_touch_rsi_profit_protection_2025/
