@@ -79,6 +79,7 @@ def prepare_year(symbol,year):
         raw=load(symbol)[COLS]
     else:
         raw=archive2024(symbol) if year==2024 else archive2026(symbol)
+    raw=raw[COLS].astype("float64")
     raw.index=raw.index.astype("datetime64[ns, UTC]")
     good,coverage=complete_months(raw,year)
     assert good,("no complete months",symbol,year)
@@ -102,6 +103,11 @@ def prepare_year(symbol,year):
         h=bars(f,"1h");m=bars(f,"5min")
         eg.START=a
         args,allowed=eg.prepare(f,h,m)
+        # Explicit numeric contiguous arrays at the JIT boundary; pandas may preserve object dtype after concatenating empty archive partitions.
+        integer_indices={4,5,6,13,14,15}
+        args=tuple(np.ascontiguousarray(np.asarray(v,dtype=np.int64 if k in integer_indices else np.float64)) for k,v in enumerate(args))
+        allowed={key:np.ascontiguousarray(np.asarray(v,dtype=np.bool_)) for key,v in allowed.items()}
+        assert all(v.dtype.kind in "if" for v in args)
         blocks.append((args,allowed,offset,sidoffset))
         month_vectors.append(f.index.month.to_numpy())
         meta.append(dict(months=group,warmup_before_start=int(f.index.searchsorted(a)),first_scoring_minute=str(f.index[max(f.index.searchsorted(a),6000)]),signals=len(args[-1])))
