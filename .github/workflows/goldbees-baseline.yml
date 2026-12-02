@@ -1,0 +1,215 @@
+name: GOLDBEES 2024-2025 coverage and baseline
+on:
+  push:
+    branches: [research/goldbees-2024-2025-baseline]
+    paths: [.github/workflows/goldbees-baseline.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install numerical libraries
+        run: python -m pip install pandas==2.2.3 numpy==2.2.6
+      - name: Download and validate, then run independent baselines
+        env:
+          UPSTOX_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os, json, calendar, time, urllib.request, urllib.error, urllib.parse, math
+          import pandas as pd
+          import numpy as np
+          
+          KEY="NSE_EQ|INF204KB17I5"
+          BASE="https://api.upstox.com/v3/historical-candle/"
+          TOKEN=os.environ["UPSTOX_TOKEN"]
+          assert TOKEN, "Missing analytics token"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def get(unit,interval,start,end):
+              url=BASE+urllib.parse.quote(KEY,safe="")+f"/{unit}/{interval}/{end}/{start}"
+              for retry in range(3):
+                  try:
+                      req=urllib.request.Request(url,headers={"Authorization":"Bearer "+TOKEN,"Accept":"application/json"})
+                      with opener.open(req,timeout=45) as r: j=json.load(r)
+                      rows=j.get("data",{}).get("candles",[])
+                      if j.get("status")!="success" or not rows: raise RuntimeError("Empty or unsuccessful candle response")
+                      return rows
+                  except urllib.error.HTTPError as e:
+                      print("HTTP",e.code,"range",start,end,flush=True)
+                      if e.code not in (429,500,502,503,504) or retry==2: raise RuntimeError("Historical API failed") from None
+                      time.sleep(5*(retry+1))
+              raise RuntimeError("API failure")
+          def frame(rows):
+              d=pd.DataFrame(rows,columns=["t","o","h","l","c","v","oi"])
+              d["t"]=pd.to_datetime(d.t,utc=True).dt.tz_convert("Asia/Kolkata")
+              d=d.set_index("t").sort_index()
+              d=d.astype(float)
+              assert not d.index.has_duplicates and np.isfinite(d.values).all()
+              assert ((d.l>0)&(d.l<=d[["o","c"]].min(axis=1))&(d.h>=d[["o","c"]].max(axis=1))&(d.v>=0)).all()
+              return d
+          rows=[]
+          for y in (2024,2025):
+              for m in range(1,13):
+                  a=f"{y}-{m:02d}-01"; b=f"{y}-{m:02d}-{calendar.monthrange(y,m)[1]}"
+                  rr=get("minutes",1,a,b)
+                  d=frame(rr)
+                  assert all(a<=str(t.date())<=b for t in d.index)
+                  print("MONTH_COVERAGE",a,len(d),d.index.normalize().nunique(),flush=True)
+                  rows+=rr
+                  time.sleep(.3)
+          raw=frame(rows)
+          daily=frame(get("days",1,"2024-01-01","2025-12-31"))
+          d=raw.between_time("09:15","15:29").copy()
+          days=d.index.normalize()
+          counts=d.groupby(days).size()
+          missing=set(daily.index.date)-set(raw.index.date)
+          short=counts[counts!=375]
+          outside=len(raw)-len(d)
+          # Report special or incomplete sessions, never silently synthesize missing prices.
+          coverage=dict(raw_minutes=len(raw),regular_minutes=len(d),daily_sessions=len(daily),raw_sessions=raw.index.normalize().nunique(),missing_dates=sorted(map(str,missing)),nonstandard_or_incomplete={str(k.date()):int(v) for k,v in short.items()},outside_regular_minutes=outside)
+          print("COVERAGE",json.dumps(coverage),flush=True)
+          if missing: raise RuntimeError("Missing trading dates; no backtest")
+          if any(v<300 for v in counts):
+              print("WARNING: partial/special sessions retained; no synthetic bars; no overnight positions opened from partial-session daily signals",flush=True)
+          # Only contiguous regular-session minutes can be used for entries; stops use next observed price.
+          assert len(d)>100000
+          idx=d.index
+          day=idx.normalize()
+          op,hi,lo,cl,vol=(d[k].to_numpy() for k in ("o","h","l","c","v"))
+          first=np.r_[True,day[1:]!=day[:-1]]
+          last=np.r_[day[1:]!=day[:-1],True]
+          contiguous=np.r_[False,(idx[1:]-idx[:-1])==pd.Timedelta(minutes=1)]
+          months=pd.period_range("2024-01","2025-12",freq="M").astype(str)
+          monthidx=idx.strftime("%Y-%m")
+          def wilder(s,n):return s.ewm(alpha=1/n,adjust=False,min_periods=n).mean()
+          def indicators(b):
+              p=b.c.shift()
+              tr=pd.concat([b.h-b.l,(b.h-p).abs(),(b.l-p).abs()],axis=1).max(axis=1)
+              atr=wilder(tr,14)
+              atr10=wilder(tr,10)
+              mid=(b.h+b.l)/2
+              upper=(mid+3*atr10).to_numpy(); lower=(mid-3*atr10).to_numpy()
+              close=b.c.to_numpy(); trend=np.zeros(len(b),dtype=int)
+              for i in range(1,len(b)):
+                  if not np.isfinite(upper[i]):continue
+                  if not np.isfinite(upper[i-1]): trend[i]=1;continue
+                  if upper[i]>=upper[i-1] and close[i-1]<=upper[i-1]:upper[i]=upper[i-1]
+                  if lower[i]<=lower[i-1] and close[i-1]>=lower[i-1]:lower[i]=lower[i-1]
+                  trend[i]=(-1 if close[i]<lower[i] else 1) if trend[i-1]>=0 else (1 if close[i]>upper[i] else -1)
+              delta=b.c.diff()
+              gain=wilder(delta.clip(lower=0),14); loss=wilder(-delta.clip(upper=0),14)
+              rsi=100-100/(1+gain/loss.replace(0,np.nan));rsi=rsi.mask((loss==0)&(gain>0),100)
+              return atr,pd.Series(trend,index=b.index),rsi
+          def bars(n):
+              b=d.resample(f"{n}min",origin="start_day",offset="9h15min",label="right",closed="left").agg({"o":"first","h":"max","l":"min","c":"last","v":"sum"})
+              cnt=d.c.resample(f"{n}min",origin="start_day",offset="9h15min",label="right",closed="left").count()
+              return b[cnt==n].dropna()
+          def map_signal(b,s,x,atr):
+              # Signal timestamp is the END of its completed bar; execution is the next minute open.
+              z=pd.DataFrame({"entry":s.fillna(False),"exit":x.fillna(False),"atr":atr}).reindex(idx)
+              return z.entry.fillna(False).to_numpy(bool),z.exit.fillna(False).to_numpy(bool),z.atr.to_numpy(float)
+          spec=[]
+          for n in (5,15,60):
+              b=bars(n); atr,st,rsi=indicators(b); ema=b.c.ewm(span=20,adjust=False,min_periods=20).mean()
+              if n in (15,60):
+                  spec.append((f"EMA20_ST_{n}m",False,*map_signal(b,(b.c>ema)&(b.c.shift()<=ema.shift())&(st==1),(b.c<ema)|(st==-1),atr)))
+                  high=b.h.shift().rolling(20).max(); low=b.l.shift().rolling(10).min()
+                  spec.append((f"DONCHIAN_{n}m",False,*map_signal(b,b.c>high,b.c<low,atr)))
+              if n in (5,15):
+                  session=b.index.normalize(); pv=((b.h+b.l+b.c)/3*b.v).groupby(session).cumsum(); vv=b.v.groupby(session).cumsum()
+                  vwap=pv/vv.replace(0,np.nan); same=pd.Series(session,index=b.index).eq(pd.Series(session,index=b.index).shift())
+                  spec.append((f"VWAP_{n}m",False,*map_signal(b,same&(b.c>vwap)&(b.c.shift()<=vwap.shift()),b.c<vwap,atr)))
+                  spec.append((f"RSI_{n}m",False,*map_signal(b,(rsi>30)&(rsi.shift()<=30),rsi>=55,atr)))
+                  # Opening range = first 15 minutes; entry only after range is complete.
+                  opening=d.between_time("09:15","09:29").groupby(d.between_time("09:15","09:29").index.normalize())
+                  oh=opening.h.max(); ol=opening.l.min(); oc=opening.c.count()
+                  rh=pd.Series(session.map(oh),index=b.index); rl=pd.Series(session.map(ol),index=b.index)
+                  rc=pd.Series(session.map(oc),index=b.index)
+                  after=(b.index.hour*60+b.index.minute)>570
+                  spec.append((f"ORB_{n}m",False,*map_signal(b,after&(rc==15)&(b.c>rh)&(b.c.shift()<=rh),b.c<rl,atr)))
+          # Overnight signals use only completed regular sessions, entry at the following session open.
+          db=d.groupby(day).agg({"o":"first","h":"max","l":"min","c":"last","v":"sum"})
+          db=db[counts==375]
+          da,_,_=indicators(db)
+          roc=db.c.pct_change(20); shortroc=db.c.pct_change(5)
+          # Map the prior observed session; do not carry signals across an incomplete session.
+          daily_sig=(roc>0)&(shortroc>0); daily_exit=(roc<=0)|(shortroc<=0)
+          entries=np.zeros(len(d),bool); exits=entries.copy(); av=np.full(len(d),np.nan)
+          starts=np.flatnonzero(first)
+          for j in range(1,len(starts)):
+              i=starts[j]; prev=day[starts[j-1]]
+              if prev in db.index:
+                  entries[i]=bool(daily_sig.loc[prev]);exits[i]=bool(daily_exit.loc[prev]);av[i]=da.loc[prev]
+          spec.append(("OVERNIGHT_DAILY_ROC",True,entries,exits,av))
+          # Intraday vs delivery cost estimate for current Upstox Plus, zero STT for gold ETF;
+          # exchange charge 0.00297%, SEBI 0.0001%, IPFT 0.0001%, stamp 0.003% intraday or 0.015% delivery buys.
+          # DP INR 20 per delivery sale, GST 18% on brokerage/exchange/SEBI/IPFT/DP.
+          def cost(value,buy,overnight):
+              brokerage=min(30,value*(.025 if overnight else .001))
+              taxable=brokerage+value*(.0000297+.000001+.000001)+(20 if overnight and not buy else 0)
+              return taxable*1.18+(value*(.00015 if overnight else .00003) if buy else 0)
+          def simulate(name,overnight,entry,exit,atr,capital,risk,slip):
+              cash=float(capital); qty=0; buyprice=stop=target=peak=0.; initial=0.; eqpeak=cash; dd=0.; wins=0; pnl=[]; fees=0.; me={}; trailed=False
+              for i in range(len(d)):
+                  if qty:
+                      reason=False; price=op[i]
+                      if op[i]<=stop:reason=True
+                      elif op[i]>=target:reason=True;price=target
+                      elif exit[i] or (last[i] and not overnight):reason=True;price=op[i]
+                      elif lo[i]<=stop:reason=True;price=stop
+                      elif hi[i]>=target:reason=True;price=target
+                      if reason or i==len(d)-1:
+                          if not reason:price=cl[i]
+                          price*=1-slip; val=qty*price; f=cost(val,False,overnight)
+                          cash+=val-f; fees+=f; p=val-f-initial;pnl.append(p);wins+=p>0;qty=0
+                          # No same-minute reentry.
+                          entered=False
+                      else:
+                          if risk=="atr_trail":
+                              peak=max(peak,hi[i]);stop=max(stop,peak-2*(buyprice-initial_stop))
+                          entered=False
+                  else:
+                      entered=False
+                      if entry[i] and np.isfinite(atr[i]) and atr[i]>0 and (overnight or (not last[i] and contiguous[i])):
+                          price=op[i]*(1+slip); q=int(cash/price)
+                          while q>0 and q*price+cost(q*price,True,overnight)>cash:q-=1
+                          if q:
+                              qty=q;buyprice=price;peak=price;dist=price*.005 if risk=="fixed" else 1.5*atr[i]
+                              initial_stop=price-dist;stop=initial_stop;target=price+2*dist if risk!="atr_trail" else float("inf")
+                              f=cost(q*price,True,overnight);initial=q*price+f;cash-=initial;fees+=f;entered=True
+                              # Conservative same-entry-minute stop priority; target only if stop not touched.
+                              if lo[i]<=stop or hi[i]>=target:
+                                  p=(stop if lo[i]<=stop else target)*(1-slip); val=q*p; f=cost(val,False,overnight)
+                                  cash+=val-f; fees+=f; net=val-f-initial;pnl.append(net);wins+=net>0;qty=0
+                  equity=cash+(qty*cl[i]-cost(qty*cl[i],False,overnight) if qty else 0)
+                  eqpeak=max(eqpeak,equity);dd=max(dd,1-equity/eqpeak)
+                  if last[i]:me[monthidx[i]]=equity
+              prev=capital; mr={}
+              for m in months:
+                  if m in me:mr[m]=round(100*(me[m]/prev-1),4);prev=me[m]
+              gp=sum(x for x in pnl if x>0);gl=-sum(x for x in pnl if x<0)
+              return dict(strategy=name,risk=risk,capital=capital,slippage_bps=slip*10000,trades=len(pnl),win_pct=round(100*wins/max(1,len(pnl)),2),net_pct=round(100*(cash/capital-1),3),net_inr=round(cash-capital,2),profit_factor=round(gp/gl,3) if gl else None,drawdown_pct=round(100*dd,3),fees=round(fees,2),positive_months=sum(x>0 for x in mr.values()),monthly=mr)
+          results=[]
+          for name,overnight,e,x,a in spec:
+              for capital in (5000,10000):
+                  for risk in ("fixed","atr","atr_trail"):
+                      for slip in (0,.0005):
+                          z=simulate(name,overnight,e,x,a,capital,risk,slip)
+                          results.append(z)
+                          print("RESULT",json.dumps(z),flush=True)
+          for capital in (5000,10000):
+              q=int(capital/op[0])
+              while q and q*op[0]+cost(q*op[0],True,True)>capital:q-=1
+              c=capital-q*op[0]-cost(q*op[0],True,True); end=c+q*cl[-1]-cost(q*cl[-1],False,True)
+              print("BUY_HOLD",json.dumps(dict(capital=capital,net_pct=100*(end/capital-1))),flush=True)
+          # No raw licensed data, trades, prices, credentials, or candle artifacts published.
+          summary=pd.DataFrame([{k:v for k,v in r.items() if k!="monthly"} for r in results])
+          print("TOP_BASELINE_BY_MONTHS",summary.sort_values(["positive_months","net_pct"],ascending=False).head(15).to_json(orient="records"),flush=True)
+          PY
