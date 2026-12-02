@@ -97,6 +97,7 @@ def main(symbol):
     rows=[]
     for ix,((su,sl),rr,hold,mode) in enumerate(itertools.product(stops,ratios,HOLD,[0,1])):
         tu,tp=su,sl*rr
+        assert np.isclose(tp/sl,rr), "RR target distance mismatch"
         exits=(su,sl,tu,tp,0,0,0,mode,1,0,0,0.,0.,0.)
         for filt,policy in itertools.product(FILTERS,POLICIES):
             row=dict(symbol=symbol,rr=rr,slunit=su,sl=sl,tpunit=tu,tp=tp,max_hold_minutes=hold,st_exit=bool(mode),filter=filt,policy=policy)
