@@ -32,17 +32,21 @@ jobs:
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self,*a,**kw): return None
           opener=urllib.request.build_opener(NoRedirect())
-          def get(unit,interval,start,end):
-              url=BASE+urllib.parse.quote(KEY,safe="")+f"/{unit}/{interval}/{end}/{start}"
+          def get(unit,interval,start,end,key=KEY):
+              url=BASE+urllib.parse.quote(key,safe="")+f"/{unit}/{interval}/{end}/{start}"
               for retry in range(3):
                   try:
-                      req=urllib.request.Request(url,headers={"Authorization":"Bearer "+TOKEN,"Accept":"application/json"})
+                      req=urllib.request.Request(url,headers={"Authorization":"Bearer "+TOKEN,"Accept":"application/json","Content-Type":"application/json","User-Agent":"upstox-history-research/1.0"})
                       with opener.open(req,timeout=45) as r: j=json.load(r)
                       rows=j.get("data",{}).get("candles",[])
                       if j.get("status")!="success" or not rows: raise RuntimeError("Empty or unsuccessful candle response")
                       return rows
                   except urllib.error.HTTPError as e:
-                      print("HTTP",e.code,"range",start,end,flush=True)
+                      import re
+                      try: err=json.loads(e.read())
+                      except Exception: err={}
+                      codes=[x.get("errorCode") for x in err.get("errors",[]) if isinstance(x,dict) and re.fullmatch(r"UDAPI\d+",str(x.get("errorCode","")))]
+                      print("HTTP",e.code,"range",start,end,"codes",codes,flush=True)
                       if e.code not in (429,500,502,503,504) or retry==2: raise RuntimeError("Historical API failed") from None
                       time.sleep(5*(retry+1))
               raise RuntimeError("API failure")
@@ -54,6 +58,10 @@ jobs:
               assert not d.index.has_duplicates and np.isfinite(d.values).all()
               assert ((d.l>0)&(d.l<=d[["o","c"]].min(axis=1))&(d.h>=d[["o","c"]].max(axis=1))&(d.v>=0)).all()
               return d
+          control=get("minutes",1,"2025-01-02","2025-01-02","NSE_INDEX|Nifty 50")
+          print("NIFTY_CONTROL",len(control),flush=True)
+          sample=get("minutes",1,"2025-01-02","2025-01-02")
+          print("GOLDBEES_CONTROL",len(sample),flush=True)
           rows=[]
           for y in (2024,2025):
               for m in range(1,13):
