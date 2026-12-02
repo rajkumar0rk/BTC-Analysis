@@ -15,7 +15,7 @@ COLS=["open","high","low","close"]
 
 def read_checked(p,sha,rows):
     assert hashlib.sha256(p.read_bytes()).hexdigest()==sha,("sha mismatch",str(p))
-    d=pd.read_csv(p,usecols=["time"]+COLS)
+    d=pd.read_csv(p,usecols=["time"]+COLS,dtype={"time":"int64",**{c:"float64" for c in COLS}})
     assert len(d)==rows,("row mismatch",str(p))
     d.index=pd.to_datetime(d.time,unit="s",utc=True).astype("datetime64[ns, UTC]")
     assert d.index.is_unique and d.index.is_monotonic_increasing
@@ -79,6 +79,7 @@ def prepare_year(symbol,year):
         raw=load(symbol)[COLS]
     else:
         raw=archive2024(symbol) if year==2024 else archive2026(symbol)
+    raw.index=raw.index.astype("datetime64[ns, UTC]")
     good,coverage=complete_months(raw,year)
     assert good,("no complete months",symbol,year)
     runs=[]
