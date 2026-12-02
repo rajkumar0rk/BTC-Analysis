@@ -44,6 +44,12 @@ def grid(symbol):
     # Compare pure bracket versus ST protective exit on a compact RR grid.
     for sl,tp in itertools.product([.5,1,2],[1,2,3,4]):
         add("atr_bracket_only",3,sl,3,tp,mode=0)
+    # Explicit R multiples; both pure brackets and ST-protected brackets.
+    for unit,levels,label in [(1,pts,"points"),(2,[.0025,.005,.01,.015,.02],"pct"),(3,[.5,1,1.5,2,3],"atr")]:
+        for sl,rr,mode in itertools.product(levels,[.5,1,1.5,2,2.5,3,4,5],[0,1]):
+            add("rr_"+label+("_st" if mode else "_only"),unit,sl,unit,sl*rr,mode=mode)
+            a[-1]["rr"]=rr
+    # Report all named test rows, including overlapping parameter tuples.
     return a
 
 @njit
@@ -189,20 +195,28 @@ def main():
                 st,tr,mo,mn=evaluate(raw,months)
                 if mode=="original":base=tr;baseline=st
                 removed=[v for k,v in base.items() if k not in tr]
-                record=dict(symbol=symbol,config=n,filter=mode,**g,**st,baseline_trades=baseline["trades"],baseline_net_offer=baseline["net_offer"],baseline_net_normal=baseline["net_normal"],delta_offer=round(st["net_offer"]-baseline["net_offer"],2),removed_wins=sum(v>0 for v in removed),removed_losses=sum(v<0 for v in removed),new_trades=len(set(tr)-set(base)))
+                record=dict(symbol=symbol,config=n,filter=mode,**g,**st,baseline_trades=baseline["trades"],baseline_net_offer=baseline["net_offer"],baseline_net_normal=baseline["net_normal"],delta_offer=round(st["net_offer"]-baseline["net_offer"],2),removed_wins=int(sum(v>0 for v in removed)),removed_losses=int(sum(v<0 for v in removed)),new_trades=len(set(tr)-set(base)))
                 rows.append(record)
                 for k in range(12):monthly.append(dict(symbol=symbol,config=n,filter=mode,month=k+1,net_offer=round(mo[k],2),net_normal=round(mn[k],2)))
-                if n==0:print("BASELINE",json.dumps(record),flush=True)
+                if n==0:
+                    print("BASELINE",json.dumps(record,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+                    expected={"BTCUSD":(220,-82.13),"ETHUSD":(210,94.42)}[symbol]
+                    if mode=="original":assert (st["trades"],st["net_offer"])==expected, ("baseline regression",symbol,st)
             if n%50==0:print("PROGRESS",symbol,n,flush=True)
+        pd.DataFrame(rows).to_csv(OUT/"all_configurations.csv",index=False)
+        pd.DataFrame(monthly).to_csv(OUT/"monthly.csv",index=False)
     d=pd.DataFrame(rows);d.to_csv(OUT/"all_configurations.csv",index=False)
     pd.DataFrame(monthly).to_csv(OUT/"monthly.csv",index=False)
     for symbol in ["BTCUSD","ETHUSD"]:
         v=d[d.symbol==symbol]
-        print("TOTAL",json.dumps(dict(symbol=symbol,configurations=len(v),profitable_offer=int((v.net_offer>0).sum()),profitable_normal=int((v.net_normal>0).sum()),max_months=int(v.positive_months.max()),max_normal_months=int(v.normal_positive_months.max()))),flush=True)
+        print("TOTAL",json.dumps(dict(symbol=symbol,configurations=len(v),profitable_offer=int((v.net_offer>0).sum()),profitable_normal=int((v.net_normal>0).sum()),max_months=int(v.positive_months.max()),max_normal_months=int(v.normal_positive_months.max()),unique_parameter_sets=len(v.drop_duplicates(["filter","slunit","sl","tpunit","tp","trailunit","trail","act","mode","closes","be"])))),flush=True)
         for family,w in v.groupby("family"):
             for metric in ["net_offer","net_normal"]:
                 best=w.sort_values([metric,"positive_months"],ascending=False).iloc[0]
                 print("FAMILY",metric,json.dumps(best.to_dict(),default=str),flush=True)
+        for (family,rr),w in v[v.family.str.startswith("rr_")].groupby(["family","rr"]):
+            best=w.sort_values(["net_offer","positive_months"],ascending=False).iloc[0]
+            print("RR",json.dumps(best.to_dict(),default=str),flush=True)
         for mode,w in v.groupby("filter"):
             best=w.sort_values(["net_offer","positive_months"],ascending=False).iloc[0]
             print("FILTER",json.dumps(best.to_dict(),default=str),flush=True)
