@@ -126,21 +126,23 @@ def replay(f,h,m,mode,symbol,flip_exit):
                 update(O[i])
                 if side*(O[i]-stop)<=0:close(i,O[i],"stop")
         for a,b in zip(path,path[1:]):
-            if side:
-                if side*(b-stop)<=0:close(i,stop,"stop")
-                else:update(b)
             if armed and min(a,b)<=he[j]<=max(a,b):
+                touch=float(he[j])
+                # Advance existing trade only as far as the touch, not past it.
+                if side:
+                    if side*(touch-stop)<=0:close(i,stop,"stop")
+                    else:update(touch)
                 armed=False
                 d=int(hd[j]);r=float(hr[j])
                 passed=accepts(mode,d,r,float(hp[j]))
                 signals.append(dict(signal=str(times[i]),side=d,rsi=r,accepted=passed,blocked=bool(side)))
                 if not side and passed and d:
-                    side=d;entry=float(he[j]);ei=i;bad=0;peak=entry
+                    side=d;entry=touch;ei=i;bad=0;peak=entry
                     stop=entry-side*ha[j]*(2 if symbol=="BTCUSD" else 1)
                     update(entry)
-                    # Only the remainder of the segment follows the fill.
-                    if side*(b-stop)<=0:close(i,stop,"stop")
-                    else:update(b)
+            if side:
+                if side*(b-stop)<=0:close(i,stop,"stop")
+                else:update(b)
     if side:close(len(times)-1,C[-1],"year_end")
     return ledger,signals
 
@@ -158,7 +160,8 @@ def main():
                 t.to_csv(OUT/(name+"_trades.csv"),index=False);s.to_csv(OUT/(name+"_signals.csv"),index=False)
                 if baseline is None:baseline=t.copy()
                 key=lambda df:set(zip(df.signal,df.side))
-                removed=baseline.loc[[(a,b) not in key(t) for a,b in zip(baseline.signal,baseline.side)]]
+                newkeys=key(t)
+                removed=baseline.loc[[(a,b) not in newkeys for a,b in zip(baseline.signal,baseline.side)]]
                 added=key(t)-key(baseline)
                 eq=t.offer.cumsum();dd=(eq.cummax().clip(lower=0)-eq).max() if len(t) else 0
                 monthly=t.groupby(t.exit_time.str[:7]).offer.sum()
