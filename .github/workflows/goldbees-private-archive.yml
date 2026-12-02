@@ -1,0 +1,123 @@
+name: Archive private GOLDBEES candles to R2
+on:
+  push:
+    branches: [research/goldbees-2024-2025-baseline]
+    paths: [.github/workflows/goldbees-private-archive.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: goldbees-private-archive
+  cancel-in-progress: false
+jobs:
+  archive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: cloudflare-production
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Archive validated candles and verify private R2 read-back
+        env:
+          UPSTOX_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          BUCKET: ${{ vars.CF_PRIVATE_MARKET_DATA_BUCKET }}
+        run: |
+          python - <<'PY'
+          import os, re, json, csv, io, gzip, hashlib, calendar, datetime as dt, math, time
+          import urllib.request as u, urllib.parse as p, urllib.error as e
+          class NoRedirect(u.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw): return None
+          opener=u.build_opener(NoRedirect())
+          def request(base,path,token,method="GET",data=None,ctype="application/json",allow404=False):
+              assert base in ("https://api.upstox.com","https://api.cloudflare.com")
+              try:
+                  req=u.Request(base+path, data=data, method=method, headers={"Authorization":"Bearer "+token,"Accept":"application/json" if ctype=="application/json" else "*/*","Content-Type":ctype,"User-Agent":"private-market-data-archive/1.0"})
+                  with opener.open(req,timeout=90) as r:
+                      return r.read(30000001)
+              except e.HTTPError as err:
+                  if allow404 and err.code==404: return None
+                  print("API_ERROR",base,method,err.code,flush=True)
+                  raise SystemExit("API request failed; no credentials or private response published") from None
+              except Exception:
+                  raise SystemExit("Network request failed") from None
+          up=os.environ.get("UPSTOX_TOKEN","")
+          cf=os.environ.get("CLOUDFLARE_API_TOKEN","")
+          account=os.environ.get("CLOUDFLARE_ACCOUNT_ID","")
+          bucket=os.environ.get("BUCKET","") or "btc-analysis-private-market-data"
+          assert up and cf and re.fullmatch(r"[a-fA-F0-9]{32}",account), "Missing Upstox or Cloudflare credentials"
+          assert re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]",bucket)
+          prefix=f"/client/v4/accounts/{account}/r2/buckets"
+          def cfraw(path,**kw): return request("https://api.cloudflare.com",prefix+path,cf,**kw)
+          def cfjson(path,**kw):
+              b=cfraw(path,**kw)
+              if b is None:return None
+              j=json.loads(b)
+              assert j.get("success") is True,"Cloudflare operation unsuccessful"
+              return j["result"]
+          if cfjson("/"+bucket,allow404=True) is None:
+              cfjson("",method="POST",data=json.dumps({"name":bucket}).encode())
+              print("CREATED_PRIVATE_BUCKET",bucket,flush=True)
+          def check_private():
+              managed=cfjson("/"+bucket+"/domains/managed")
+              custom=cfjson("/"+bucket+"/domains/custom")
+              assert managed.get("enabled") is False and isinstance(custom.get("domains"),list) and not custom["domains"],"Bucket privacy cannot be verified"
+          check_private()
+          print("PRIVATE_BUCKET_VERIFIED",bucket,flush=True)
+          ist=dt.timezone(dt.timedelta(hours=5,minutes=30))
+          def candles(unit,start,end):
+              path="/v3/historical-candle/NSE_EQ%7CINF204KB17I5/"+unit+"/1/"+end+"/"+start
+              j=json.loads(request("https://api.upstox.com",path,up))
+              rows=j.get("data",{}).get("candles",[])
+              assert j.get("status")=="success" and rows,"Empty candle response"
+              return rows
+          def verify(rows,y):
+              seen=set(); days=set()
+              for c in rows:
+                  assert len(c)==7
+                  t=dt.datetime.fromisoformat(c[0])
+                  assert t.tzinfo and t.astimezone(ist).year==y and not t.second and not t.microsecond and t not in seen
+                  o,h,l,cl,v,oi=map(float,c[1:])
+                  assert all(map(math.isfinite,(o,h,l,cl,v,oi))) and 0<l<=min(o,cl)<=max(o,cl)<=h and v>=0 and oi>=0
+                  seen.add(t); days.add(t.astimezone(ist).date())
+              return days
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def store(key,data,ctype):
+              path="/"+bucket+"/objects/"+p.quote(key,safe="/")
+              current=cfraw(path,ctype=ctype,allow404=True)
+              if current is not None:
+                  assert sha(current)==sha(data),"Existing object differs; refusing overwrite"
+              else:
+                  cfjson(path,method="PUT",data=data,ctype=ctype)
+              got=cfraw(path,ctype=ctype)
+              assert sha(got)==sha(data) and len(got)==len(data),"Read-back integrity mismatch"
+              print("R2_VERIFIED",key,"bytes",len(data),"sha256",sha(data),flush=True)
+              return dict(key=key,bytes=len(data),sha256=sha(data))
+          base="historical-data/NSE/GOLDBEES/1m/"
+          files=[]
+          for y in (2024,2025):
+              rows=[]
+              for m in range(1,13):
+                  a=f"{y}-{m:02d}-01"; b=f"{y}-{m:02d}-{calendar.monthrange(y,m)[1]}"
+                  rr=candles("minutes",a,b)
+                  assert all(a<=str(dt.datetime.fromisoformat(c[0]).astimezone(ist).date())<=b for c in rr)
+                  rows.extend(rr); time.sleep(.3)
+              days=verify(rows,y)
+              daily=verify(candles("days",f"{y}-01-01",f"{y}-12-31"),y)
+              assert days==daily,"Trading session mismatch"
+              rows.sort(key=lambda c:dt.datetime.fromisoformat(c[0]))
+              out=io.StringIO(newline="")
+              w=csv.writer(out,lineterminator="\n")
+              w.writerow(("timestamp","open","high","low","close","volume","open_interest"))
+              w.writerows(rows)
+              b=gzip.compress(out.getvalue().encode(),compresslevel=9,mtime=0)
+              f=store(base+str(y)+".csv.gz",b,"application/gzip")
+              files.append(dict(f,year=y,rows=len(rows),sessions=len(days)))
+              print("YEAR_COVERAGE",y,len(rows),len(days),flush=True)
+          manifest=dict(symbol="GOLDBEES",source="Upstox",interval="1m",files=files,notes="All returned candles retained including special sessions; session dates matched daily API; individual minute gaps not imputed.")
+          store(base+"manifest.json",json.dumps(manifest,sort_keys=True,indent=2).encode(),"application/json")
+          check_private()
+          print("ARCHIVE_COMPLETE",sum(f["rows"] for f in files),"bytes",sum(f["bytes"] for f in files),flush=True)
+          PY
