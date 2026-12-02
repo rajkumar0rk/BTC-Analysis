@@ -1,0 +1,32 @@
+name: Research first touch objective ranking
+on:
+  push:
+    branches: [research/st-first-touch-rsi-replay-20261202]
+    paths: [.github/workflows/research-first-touch-objective-ranking.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  rank:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 46836282043
+          github-token: ${{ github.token }}
+          path: results
+          pattern: first-touch-multiyear-*
+      - run: pip install pandas
+      - shell: python
+        run: |
+          import pandas as pd, json
+          from pathlib import Path
+          for p in sorted(Path("results").rglob("all_configurations.csv.gz")):
+              d=pd.read_csv(p)
+              assert len(d)==49504
+              good=d[d.all_years_profit]
+              for scope,q in [("all",d),("all_years_profit",good)]:
+                  for objective,sort in [("trades",["total_trades","total_normal","total_positive_months"]),("months",["total_positive_months","total_normal","total_trades"]),("profit",["total_normal","total_positive_months","total_trades"])]:
+                      for r in q.sort_values(sort,ascending=False).head(3).to_dict("records"):
+                          print("RANK",json.dumps(dict(scope=scope,objective=objective,**r),default=str))
