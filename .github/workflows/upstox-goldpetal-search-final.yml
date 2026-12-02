@@ -1,0 +1,59 @@
+name: Upstox GOLDPETAL search filter verification
+on:
+  push:
+    branches: [research/btc-options-data-probe-20261128]
+    paths: [.github/workflows/upstox-goldpetal-search-final.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare documented search filters and pagination
+        env:
+          TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os,json,urllib.request,urllib.parse,urllib.error,datetime as dt,time,re
+          token=os.environ["TOKEN"]
+          assert token
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          cases={"COMM_FUT":{"segments":"COMM","instrument_types":"FUT"},"FUT_segment":{"segments":"FUT"},"FUT_type_only":{"instrument_types":"FUT"},"no_segment_or_type":{}}
+          dates="2025-01-31,2025-06-30,2025-10-31,2025-11-28,2025-12-31,2024-03-28,2024-12-31"
+          def search(label,filters,expiry=None):
+              rows=[]; page=1
+              while True:
+                  params=dict(query="GOLDPETAL",exchanges="MCX",records=30,page_number=page,**filters)
+                  if expiry:params["expiry"]=expiry
+                  req=urllib.request.Request("https://api.upstox.com/v2/instruments/search?"+urllib.parse.urlencode(params),headers={"Authorization":"Bearer "+token,"Accept":"application/json","Content-Type":"application/json","User-Agent":"upstox-history-research/1.0"})
+                  try:
+                      with opener.open(req,timeout=20) as r:j=json.loads(r.read());status=r.status
+                  except urllib.error.HTTPError as e:
+                      print("SEARCH_RESULT",json.dumps(dict(test=label,status=e.code)),flush=True)
+                      if e.code in (401,403,429):raise SystemExit("Access denied or rate limited")
+                      return
+                  batch=j.get("data",[])
+                  if not isinstance(batch,list):raise SystemExit("Unexpected response")
+                  rows+=batch
+                  meta=j.get("meta_data",{}).get("page",{})
+                  pages=int(meta.get("total_pages",1))
+                  if pages>20:raise SystemExit("Unexpected page count; stop")
+                  if page>=pages:break
+                  page+=1;time.sleep(1)
+              matches=[x for x in rows if x.get("underlying_symbol")=="GOLDPETAL" and x.get("instrument_type")=="FUT" and x.get("segment")=="MCX_FO"]
+              def date(x):
+                  v=x.get("expiry")
+                  if isinstance(v,(int,float)):return dt.datetime.fromtimestamp(v/1000,dt.timezone(dt.timedelta(hours=5,minutes=30))).date().isoformat()
+                  return str(v)[:10]
+              hist=[x for x in matches if date(x)[:4] in ("2024","2025")]
+              print("SEARCH_RESULT",json.dumps(dict(test=label,status=status,pages=page,total_records=len(rows),goldpetal_futures=len(matches),expiries=sorted(set(map(date,matches))),historical_matches=len(hist),historical_keys=[{"key":x.get("instrument_key"),"expiry":date(x)} for x in hist])),flush=True)
+          for label,filters in cases.items():
+              search(label+"_control",filters)
+              time.sleep(1)
+              search(label+"_historical",filters,dates)
+              time.sleep(1)
+          PY
