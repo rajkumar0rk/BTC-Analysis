@@ -1,0 +1,39 @@
+name: Research asymmetric RSI loss dates
+on:
+  push:
+    branches: [research/st-first-touch-rsi-replay-20261202]
+    paths:
+      - .github/workflows/research-asymmetric-rsi-loss-dates.yml
+      - scripts/research_asymmetric_rsi_loss_dates.py
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/research_st_first_touch_rsi_reconstruction.py
+            scripts/research_st_first_touch_rsi_exit_grid.py
+            scripts/research_st_first_touch_rsi_profit_protection.py
+            scripts/research_st_first_touch_multiyear.py
+            scripts/research_first_touch_asymmetric_rsi.py
+            scripts/research_asymmetric_rsi_loss_dates.py
+            data/delta_india/BTCUSD/1m
+            data/delta_india/BTCUSD/2024_verified_archive
+            data/delta_india/ETHUSD/1m
+            data/delta_india/2024_recovery_candidates
+          sparse-checkout-cone-mode: false
+          lfs: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy pandas numba
+      - run: python scripts/research_asymmetric_rsi_loss_dates.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asymmetric-rsi-loss-dates
+          path: analysis/asymmetric_rsi_loss_dates/
