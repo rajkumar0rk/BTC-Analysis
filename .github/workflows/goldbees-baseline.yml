@@ -176,7 +176,7 @@ jobs:
                       if reason or i==len(d)-1:
                           if not reason:price=cl[i]
                           price*=1-slip; val=qty*price; f=cost(val,False,overnight)
-                          cash+=val-f; fees+=f; p=val-f-initial;pnl.append(p);wins+=p>0;qty=0
+                          cash+=val-f; fees+=f; p=val-f-initial;pnl.append(p);wins+=int(p>0);qty=0
                           # No same-minute reentry.
                           entered=False
                       else:
@@ -195,7 +195,7 @@ jobs:
                               # Conservative same-entry-minute stop priority; target only if stop not touched.
                               if lo[i]<=stop or hi[i]>=target:
                                   p=(stop if lo[i]<=stop else target)*(1-slip); val=q*p; f=cost(val,False,overnight)
-                                  cash+=val-f; fees+=f; net=val-f-initial;pnl.append(net);wins+=net>0;qty=0
+                                  cash+=val-f; fees+=f; net=val-f-initial;pnl.append(net);wins+=int(net>0);qty=0
                   equity=cash+(qty*cl[i]-cost(qty*cl[i],False,overnight) if qty else 0)
                   eqpeak=max(eqpeak,equity);dd=max(dd,1-equity/eqpeak)
                   if last[i]:me[monthidx[i]]=equity
@@ -203,7 +203,7 @@ jobs:
               for m in months:
                   if m in me:mr[m]=round(100*(me[m]/prev-1),4);prev=me[m]
               gp=sum(x for x in pnl if x>0);gl=-sum(x for x in pnl if x<0)
-              return dict(strategy=name,risk=risk,capital=capital,slippage_bps=slip*10000,trades=len(pnl),win_pct=round(100*wins/max(1,len(pnl)),2),net_pct=round(100*(cash/capital-1),3),net_inr=round(cash-capital,2),profit_factor=round(gp/gl,3) if gl else None,drawdown_pct=round(100*dd,3),fees=round(fees,2),positive_months=sum(x>0 for x in mr.values()),monthly=mr)
+              return dict(strategy=name,risk=risk,capital=capital,slippage_bps=slip*10000,trades=len(pnl),win_pct=round(100*wins/max(1,len(pnl)),2),net_pct=round(100*(cash/capital-1),3),net_inr=round(cash-capital,2),profit_factor=round(gp/gl,3) if gl else None,drawdown_pct=round(100*dd,3),fees=round(fees,2),positive_months=sum(int(x>0) for x in mr.values()),monthly=mr)
           results=[]
           for name,overnight,e,x,a in spec:
               for capital in (5000,10000):
@@ -211,7 +211,7 @@ jobs:
                       for slip in (0,.0005):
                           z=simulate(name,overnight,e,x,a,capital,risk,slip)
                           results.append(z)
-                          print("RESULT",json.dumps(z),flush=True)
+                          print("RESULT",json.dumps(z,default=lambda v:v.item() if isinstance(v,np.generic) else str(v)),flush=True)
           for capital in (5000,10000):
               q=int(capital/op[0])
               while q and q*op[0]+cost(q*op[0],True,True)>capital:q-=1
