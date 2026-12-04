@@ -1,0 +1,420 @@
+{
+  "source": "https://api.india.delta.exchange/v2/history/candles",
+  "venue": "Delta Exchange India",
+  "symbol": "BTCUSD",
+  "series": "exchange trade OHLCV",
+  "resolution": "5s",
+  "timezone": "UTC",
+  "time_basis": "Unix epoch seconds at start of completed candle",
+  "requested_start": "2026-10-28T00:00:00+00:00",
+  "requested_end_exclusive": "2026-12-04T00:50:00+00:00",
+  "first_available": "2026-10-29T00:00:00+00:00",
+  "last_available_open": "2026-12-04T00:49:55+00:00",
+  "rows": 622680,
+  "request_failures": [],
+  "days": [
+    {
+      "date": "2026-10-28",
+      "first": null,
+      "last_open": null,
+      "rows": 0,
+      "missing": 17280,
+      "gaps": [
+        [
+          "2026-10-28T00:00:00+00:00",
+          "2026-10-29T00:00:00+00:00",
+          17280
+        ]
+      ],
+      "sha256_gzip": null,
+      "bytes": 0
+    },
+    {
+      "date": "2026-10-29",
+      "first": "2026-10-29T00:00:00+00:00",
+      "last_open": "2026-10-29T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "abc2cabfcc9ac82d364d2bfe942fd35cf3ee0f43b9f29527d7899badb5135e65",
+      "bytes": 180194
+    },
+    {
+      "date": "2026-10-30",
+      "first": "2026-10-30T00:00:00+00:00",
+      "last_open": "2026-10-30T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "c9ad5c878c26d1a02f5e6c194aa982ca9832157af211aa82b89856c7aafc4e61",
+      "bytes": 191992
+    },
+    {
+      "date": "2026-10-31",
+      "first": "2026-10-31T00:00:00+00:00",
+      "last_open": "2026-10-31T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "c2d550163fbe04bb45963abca817edce9e66f14081cf36522d1f752221ef9ee1",
+      "bytes": 139432
+    },
+    {
+      "date": "2026-11-01",
+      "first": "2026-11-01T00:00:00+00:00",
+      "last_open": "2026-11-01T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "7468978e3c5caca369be0cc6721394efb4ae54cf95509b15d280509843723961",
+      "bytes": 135618
+    },
+    {
+      "date": "2026-11-02",
+      "first": "2026-11-02T00:00:00+00:00",
+      "last_open": "2026-11-02T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "ddce2395cc03fa000c0da0702802feecda88d614f00c4b07058a8efea9f20390",
+      "bytes": 170483
+    },
+    {
+      "date": "2026-11-03",
+      "first": "2026-11-03T00:00:00+00:00",
+      "last_open": "2026-11-03T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "e0abffdac261b215759d5f42caff3a80f3759f2452f013cddc30b4e779fdb5ef",
+      "bytes": 169758
+    },
+    {
+      "date": "2026-11-04",
+      "first": "2026-11-04T00:00:00+00:00",
+      "last_open": "2026-11-04T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "86ca73ecb2e0dea882c19b9595f22ff6247cd68d1fb80f4ef9c22e5b2a72292b",
+      "bytes": 189120
+    },
+    {
+      "date": "2026-11-05",
+      "first": "2026-11-05T00:00:00+00:00",
+      "last_open": "2026-11-05T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "a78eed8a6189021bba0f88935c963f67310df7610c63ba6cd581dabc9011e6ee",
+      "bytes": 188120
+    },
+    {
+      "date": "2026-11-06",
+      "first": "2026-11-06T00:00:00+00:00",
+      "last_open": "2026-11-06T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "17e9794cdd89c718a6384bb9a900fc7c1aab5dd2472126f7cda70635ec860503",
+      "bytes": 181835
+    },
+    {
+      "date": "2026-11-07",
+      "first": "2026-11-07T00:00:00+00:00",
+      "last_open": "2026-11-07T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "a42c3d6757cff275e28bb82627011fd5b9d4976f599ce62343b07a6ef8d14c58",
+      "bytes": 124017
+    },
+    {
+      "date": "2026-11-08",
+      "first": "2026-11-08T00:00:00+00:00",
+      "last_open": "2026-11-08T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "0e6a08eebbc4aba9c32986ad44cc9e8f271eda12511611b64a8c856a59f1923a",
+      "bytes": 135159
+    },
+    {
+      "date": "2026-11-09",
+      "first": "2026-11-09T00:00:00+00:00",
+      "last_open": "2026-11-09T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "3b3f37f76e88fe9c7d7eca53ecd6666c505a23e4183d9f6dbd3b959813339946",
+      "bytes": 186563
+    },
+    {
+      "date": "2026-11-10",
+      "first": "2026-11-10T00:00:00+00:00",
+      "last_open": "2026-11-10T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "ee7de986dfd8230e8db76d03bf2f517cb9dbb9cbeb37f5725728662d3e5e87ff",
+      "bytes": 180985
+    },
+    {
+      "date": "2026-11-11",
+      "first": "2026-11-11T00:00:00+00:00",
+      "last_open": "2026-11-11T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "e6881266fbb6312ae80b6cfac7847eb192f55f720a319d8544ed9973ec4f60fa",
+      "bytes": 178422
+    },
+    {
+      "date": "2026-11-12",
+      "first": "2026-11-12T00:00:00+00:00",
+      "last_open": "2026-11-12T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "0c4a587432f5bb93998082b7ec9872c8f330dbd81d60dcf5c5e43593a9e82b43",
+      "bytes": 176765
+    },
+    {
+      "date": "2026-11-13",
+      "first": "2026-11-13T00:00:00+00:00",
+      "last_open": "2026-11-13T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "5dfe900ba90a534c44dbe7c28db67e3b63b7300ba5121ca9368a0d1c1b542416",
+      "bytes": 196733
+    },
+    {
+      "date": "2026-11-14",
+      "first": "2026-11-14T00:00:00+00:00",
+      "last_open": "2026-11-14T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "89fcfc7b0c21c627548380c5130d3019139f2e16663f6f9bf0f11d80b93c0b9e",
+      "bytes": 199252
+    },
+    {
+      "date": "2026-11-15",
+      "first": "2026-11-15T00:00:00+00:00",
+      "last_open": "2026-11-15T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "5b16f9cb53b74f86c0c9338ca95967854ca500e69ecdbf7d591e578189de4455",
+      "bytes": 198941
+    },
+    {
+      "date": "2026-11-16",
+      "first": "2026-11-16T00:00:00+00:00",
+      "last_open": "2026-11-16T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "8792827481fbae8546cf259268742ece987b6ea3aebf48f6e72fd75d6a207792",
+      "bytes": 194271
+    },
+    {
+      "date": "2026-11-17",
+      "first": "2026-11-17T00:00:00+00:00",
+      "last_open": "2026-11-17T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "755021ee08f9c9373c91cb5d702ce0cea6694d740605780557c165843663dce9",
+      "bytes": 188756
+    },
+    {
+      "date": "2026-11-18",
+      "first": "2026-11-18T00:00:00+00:00",
+      "last_open": "2026-11-18T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "5abe60ac852a9b5bae4273e05b470b64825234d1c8ac22404656e2d00c16d96d",
+      "bytes": 188572
+    },
+    {
+      "date": "2026-11-19",
+      "first": "2026-11-19T00:00:00+00:00",
+      "last_open": "2026-11-19T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "6004715b1e3db795f744858f98f45ddeffec137742547b8ec2fc39ac2128d4ed",
+      "bytes": 196332
+    },
+    {
+      "date": "2026-11-20",
+      "first": "2026-11-20T00:00:00+00:00",
+      "last_open": "2026-11-20T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "4578586da115a699206c88167b22be6792163e0403ce981a4b678e1a1eef4cff",
+      "bytes": 206430
+    },
+    {
+      "date": "2026-11-21",
+      "first": "2026-11-21T00:00:00+00:00",
+      "last_open": "2026-11-21T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "186f1f3614307535e0cbe9628892d98656352bbdcb2fb657925f7f0fe598e564",
+      "bytes": 197097
+    },
+    {
+      "date": "2026-11-22",
+      "first": "2026-11-22T00:00:00+00:00",
+      "last_open": "2026-11-22T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "a1fce64e7cd81ea09a139899d394977c1791e64ebb4f342017e522a61b30d374",
+      "bytes": 187202
+    },
+    {
+      "date": "2026-11-23",
+      "first": "2026-11-23T00:00:00+00:00",
+      "last_open": "2026-11-23T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "e486b43cb83e1642a643bb9840d431e1f1788635d81afb173b30322544849930",
+      "bytes": 200442
+    },
+    {
+      "date": "2026-11-24",
+      "first": "2026-11-24T00:00:00+00:00",
+      "last_open": "2026-11-24T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "f494c31f293b6334b3c31b6eae034951d37290587fe1a229bdb306bb1ab7445e",
+      "bytes": 198200
+    },
+    {
+      "date": "2026-11-25",
+      "first": "2026-11-25T00:00:00+00:00",
+      "last_open": "2026-11-25T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "e315f81052aae27347d5bdf79d66a866783988c2e7de9ad1527078a902b08b14",
+      "bytes": 204553
+    },
+    {
+      "date": "2026-11-26",
+      "first": "2026-11-26T00:00:00+00:00",
+      "last_open": "2026-11-26T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "7d730dacdedcf7385e4ecb66a8b0994786e515f12c4a8f294b9ed77bd4b12911",
+      "bytes": 179584
+    },
+    {
+      "date": "2026-11-27",
+      "first": "2026-11-27T00:00:00+00:00",
+      "last_open": "2026-11-27T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "1d80b1df3e48ba55a55fa0fadc6a593055ad0b67e23f101d86cf0105825af6a4",
+      "bytes": 182109
+    },
+    {
+      "date": "2026-11-28",
+      "first": "2026-11-28T00:00:00+00:00",
+      "last_open": "2026-11-28T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "cd1ef0f96c55db9bc605991d1678b88b0c483f6ceffc1e18e21ddb555c8467a1",
+      "bytes": 162090
+    },
+    {
+      "date": "2026-11-29",
+      "first": "2026-11-29T00:00:00+00:00",
+      "last_open": "2026-11-29T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "3eac9dac337b682c2cd03f26518fe019765186497654d380d0089de30b346ee1",
+      "bytes": 175789
+    },
+    {
+      "date": "2026-11-30",
+      "first": "2026-11-30T00:00:00+00:00",
+      "last_open": "2026-11-30T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "a11061d360e96bd889e98783af6a4e97d7463cc5c9d07015ad624101a85ad2f1",
+      "bytes": 194365
+    },
+    {
+      "date": "2026-12-01",
+      "first": "2026-12-01T00:00:00+00:00",
+      "last_open": "2026-12-01T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "0e91900b9bdd4dc4661d403252f1ec1e940b0960b01eb8e920a40f6f065baa05",
+      "bytes": 191328
+    },
+    {
+      "date": "2026-12-02",
+      "first": "2026-12-02T00:00:00+00:00",
+      "last_open": "2026-12-02T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "920298548d08b2ba08de1667427e1eba8ba516040743a395ac92d6697e80bf25",
+      "bytes": 185162
+    },
+    {
+      "date": "2026-12-03",
+      "first": "2026-12-03T00:00:00+00:00",
+      "last_open": "2026-12-03T23:59:55+00:00",
+      "rows": 17280,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "6141a0960d732aaa8ee79a691516cb1d7b7f06846316b30d1054ebb3e213cc40",
+      "bytes": 225457
+    },
+    {
+      "date": "2026-12-04",
+      "first": "2026-12-04T00:00:00+00:00",
+      "last_open": "2026-12-04T00:49:55+00:00",
+      "rows": 600,
+      "missing": 0,
+      "gaps": [],
+      "sha256_gzip": "5b5d2332dadad6f17902ee69438d068dbc1970c314389841120fc79d4520562b",
+      "bytes": 7520
+    }
+  ],
+  "synthetic_rows": 0,
+  "note": "5s was observed working on the exchange endpoint but is not listed in the public resolution table. No rows were fabricated. Empty pre-retention dates and internal gaps are included in the audit.",
+  "missing_after_first_available": 0,
+  "chart_url": "https://www.delta.exchange/app/futures/trade/BTC/BTCUSD",
+  "crosscheck": {
+    "aggregation_vs_1m": "60/60 matching OHLCV for 2026-12-03 15:00–16:00 UTC",
+    "chart_matches_resolution": true,
+    "chart_export_used": false,
+    "chart_row_parity_verified": false
+  },
+  "observed_gap_count": 0,
+  "recovered_from_official_api_retry": [
+    "2026-11-22T19:15:00+00:00"
+  ],
+  "unavailable_before_archive_utc_dates": [
+    "2026-10-28"
+  ]
+}

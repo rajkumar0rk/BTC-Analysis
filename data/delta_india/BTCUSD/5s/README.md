@@ -1,0 +1,3 @@
+# Delta India BTCUSD 5-second candles
+
+Public exchange API snapshot (not a chart export), Oct 29, 2026 00:00:00 through Dec 4, 2026 00:49:55 UTC inclusive. 37 daily gzip files; 622,680 candles, zero gaps after the earliest available bar. The final day is partial by design. `time` is UTC epoch seconds; prices are USD and `volume` is returned by Delta. A missing 19:15:00 UTC Nov 22 row was recovered directly on retry. No data was synthesized. The exchange returned an empty Oct 28 and sampled older dates, so this archive is not a claim of complete exchange lifetime history. Use `manifest.json` for per-file coverage and checksums. Candles cannot reconstruct trading sequence or the order book.
