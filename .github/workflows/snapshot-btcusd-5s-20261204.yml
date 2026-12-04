@@ -1,0 +1,46 @@
+name: Snapshot public BTCUSD 5-second candles
+on:
+  push:
+    branches: [data/btcusd-5s-20261204]
+    paths: ['.github/workflows/snapshot-btcusd-5s-20261204.yml']
+permissions:
+  contents: write
+concurrency:
+  group: btcusd-5s-snapshot-20261204
+  cancel-in-progress: false
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch closed five-second candles and report coverage
+        run: |
+          set -Eeuo pipefail
+          out=data/delta_india/BTCUSD/5s
+          python scripts/download_delta_5s_public.py --start 2026-10-28T00:00:00Z --end 2026-12-04T00:50:00Z --out "$out" --jobs 6
+          python - <<'PY'
+          import json, hashlib
+          from pathlib import Path
+          p = Path('data/delta_india/BTCUSD/5s')
+          m = json.loads((p/'manifest.json').read_text())
+          assert m['symbol']=='BTCUSD' and m['resolution']=='5s'
+          assert not m['request_failures'] and m['rows']>300000 and m['synthetic_rows']==0
+          for d in m['days']:
+              if d['rows']:
+                  assert hashlib.sha256((p/(d['date']+'.csv.gz')).read_bytes()).hexdigest()==d['sha256_gzip']
+          print(f"Validated {m['rows']} rows; oldest {m['first_available']}; newest {m['last_available_open']}")
+          PY
+      - name: Commit data only on the research branch
+        run: |
+          set -Eeuo pipefail
+          test "$GITHUB_REF_NAME" = 'data/btcusd-5s-20261204'
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- data/delta_india/BTCUSD/5s
+          git commit -m "data: archive verified Delta India BTCUSD 5-second candles"
+          git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"
+          git show -s --format='COMMITTED_DATA_SHA=%H'
