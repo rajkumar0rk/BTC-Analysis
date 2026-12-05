@@ -1,0 +1,144 @@
+name: Independent arbitrage replay 2026-12-05
+on:
+  push:
+    branches: [research/arbitrage-replay-20261205]
+    paths: [.github/workflows/arbitrage-replay-20261205.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  archived-hedged:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - script: research_intraday_spread
+            output: institutional_intraday_spread
+          - script: research_market_neutral_carry
+            output: institutional_carry_stage1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pandas numpy tabulate
+      - run: python scripts/${{ matrix.script }}.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fresh-${{ matrix.output }}
+          path: analysis/${{ matrix.output }}/
+          if-no-files-found: error
+  directional-proxies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pandas numpy
+      - name: Fresh 2025 minute replay (not executable arbitrage)
+        shell: bash
+        run: |
+          mkdir -p /tmp/arb-replay
+          python - <<'PY'
+          import pandas as pd, numpy as np, pathlib, urllib.request, zipfile, io, json
+          from pathlib import Path
+          out=Path('/tmp/arb-replay')
+          months=pd.period_range('2025-01','2025-12',freq='M')
+          results=[]; skips=[]; monthly=[]
+          def local(root,field):
+              frames=[]
+              for p in sorted(root.glob('2025-??.csv.gz')):
+                  a=pd.read_csv(p,usecols=['time',field])
+                  idx=pd.to_datetime(a.time.astype('int64'),unit='s',utc=True)
+                  frames.append(pd.Series(a[field].astype(float).to_numpy(),index=idx))
+              if not frames: return pd.Series(dtype=float)
+              s=pd.concat(frames).sort_index()
+              if not s.index.is_unique: raise ValueError('duplicate Delta timestamps')
+              return s.where(s>0)
+          def remote(symbol,venue,month):
+              ticker=symbol+'USDT'
+              p='spot' if venue=='spot' else 'futures/um'
+              url=f'https://data.binance.vision/data/{p}/monthly/klines/{ticker}/1m/{ticker}-1m-{month}.zip'
+              with urllib.request.urlopen(url,timeout=90) as f: raw=f.read()
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  a=pd.read_csv(z.open(next(x for x in z.namelist() if x.endswith('.csv'))),header=None,usecols=[0,4],low_memory=False)
+              t=pd.to_numeric(a[0],errors='coerce'); v=pd.to_numeric(a[4],errors='coerce')
+              ok=t.notna()&v.notna()&(v>0)
+              t=t[ok].astype('int64')
+              idx=pd.to_datetime(t,unit='us' if t.iloc[0]>10**14 else 'ms',utc=True)
+              s=pd.Series(v[ok].to_numpy(),index=idx)
+              if not s.index.is_unique or not s.index.is_monotonic_increasing: raise ValueError('invalid Binance timestamps')
+              return s
+          for coin in ('BTC','ETH'):
+              root=Path('data/delta_india')/(coin+'USD')
+              op=local(root/'1m','open'); cl=local(root/'1m','close')
+              if op.empty or cl.empty:
+                  skips.append([coin,'all','Delta archive missing']); continue
+              marks=local(root/'institutional/history/mark_1m','close')
+              indexes=local(root/'institutional/history/index_1m','close')
+              for m in months:
+                  idx=pd.date_range(m.start_time.tz_localize('UTC'),(m+1).start_time.tz_localize('UTC'),freq='min',inclusive='left')
+                  o=op.reindex(idx).to_numpy(); c=cl.reindex(idx)
+                  sig={}
+                  for venue in ('spot','perp'):
+                      try: ref=remote(coin,venue,str(m)).reindex(idx)
+                      except Exception as e:
+                          skips.append([coin,str(m),venue+': '+str(e)]); continue
+                      basis=np.log(c/ref)
+                      mu=basis.rolling(60,min_periods=60).mean().shift(1)
+                      sd=basis.rolling(60,min_periods=60).std().shift(1)
+                      z=(basis-mu)/sd.replace(0,np.nan)
+                      sig[venue+'_spread_reversion']=pd.Series(np.where(z.abs()>=2,-np.sign(z),0),index=idx).where(z.notna())
+                      # Completed five-minute return difference, without future information.
+                      move=np.log(ref/ref.shift(5))-np.log(c/c.shift(5))
+                      sig[venue+'_lead_lag']=pd.Series(np.where(move.abs()>=.001,np.sign(move),0),index=idx).where(move.notna() & (c.rolling(6).count()==6) & (ref.rolling(6).count()==6))
+                  if not marks.empty and not indexes.empty:
+                      ratio=np.log(marks.reindex(idx)/indexes.reindex(idx))
+                      mu=ratio.rolling(60,min_periods=60).mean().shift(1)
+                      sd=ratio.rolling(60,min_periods=60).std().shift(1)
+                      z=(ratio-mu)/sd.replace(0,np.nan)
+                      sig['mark_index_reversion']=pd.Series(np.where(z.abs()>=2,-np.sign(z),0),index=idx).where(z.notna())
+                  else: skips.append([coin,str(m),'mark/index archive missing'])
+                  for strategy,signal in sig.items():
+                      s=signal.to_numpy()
+                      for hold in (5,15,25):
+                          records=[]
+                          i=0
+                          while i<len(o)-hold-1:
+                              d=s[i]
+                              if not np.isfinite(d) or d==0:
+                                  i+=1; continue
+                              e=i+1; x=e+hold
+                              # Exclude potential funding boundaries conservatively, and all price gaps.
+                              if idx[e].floor('h')!=idx[x].floor('h') or not np.isfinite(o[e:x+1]).all() or not np.isfinite(c.iloc[e:x+1]).all():
+                                  i+=1; continue
+                              qty=100/o[e]
+                              gross=d*(o[x]-o[e])*qty
+                              records.append((gross,qty,o[e],o[x]))
+                              i=x
+                          for fee_model,entry_rate,exit_rate in [('taker',.00059,.00059),('taker_offer_hypothetical',.00059,0),('maker_hypothetical',.000236,.000236),('maker_offer_hypothetical',.000236,0)]:
+                              for slip in (0,.5):
+                                  pnl=np.array([g-q*(entry*entry_rate+exit*exit_rate+2*slip) for g,q,entry,exit in records])
+                                  monthly.append(dict(asset=coin,month=str(m),strategy=strategy,hold=hold,fee=fee_model,slippage_points=slip,trades=len(pnl),wins=int((pnl>0).sum()),net_usd=float(pnl.sum()),gross_wins=float(pnl[pnl>0].sum()),gross_losses=float(-pnl[pnl<0].sum())))
+          df=pd.DataFrame(monthly)
+          df.to_csv(out/'monthly.csv',index=False)
+          if len(df):
+              keys=['asset','strategy','hold','fee','slippage_points']
+              agg=df.groupby(keys,as_index=False)[['trades','wins','net_usd','gross_wins','gross_losses']].sum()
+              agg['win_rate_pct']=100*agg.wins/agg.trades.replace(0,np.nan)
+              agg['profit_factor']=agg.gross_wins/agg.gross_losses.replace(0,np.nan)
+              agg.to_csv(out/'summary.csv',index=False)
+              print(agg[agg.fee=='taker'].sort_values('net_usd',ascending=False).head(15).to_string(index=False))
+          (out/'limitations.json').write_text(json.dumps({'skipped':skips,'data':'2025 completed minute trade-price candles, fixed $100 notional; no actual bid/ask or passive fill evidence; maker and offer are counterfactual; no 10x margin/liquidation simulation; potential hourly funding boundary excluded; USD/USDT basis not normalized; no VPS tick archives; no true hedged arbitrage in this job; no live orders'},indent=2))
+          if df.empty: raise RuntimeError('No valid market data or signal combinations')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: directional-minute-proxy-results
+          path: /tmp/arb-replay/
+          if-no-files-found: warn
