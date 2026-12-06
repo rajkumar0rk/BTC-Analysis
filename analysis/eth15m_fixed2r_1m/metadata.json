@@ -1,0 +1,14 @@
+{
+  "data_commit": "059af76cb94e7b1749b948419331f0d5cc2d96a0",
+  "capital": 100,
+  "margin": 10,
+  "leverage_ceiling": 100,
+  "sl_atr": 3,
+  "tp_R": 2,
+  "fee_gst_each_side": 0.00059,
+  "funding": "excluded matches paper bot",
+  "slippage": 0,
+  "entry_delay_s": 60,
+  "execution_proxy": "trade OHLC, not historical mark/BBO",
+  "gap_policy": "no fabricated candles; exposed trades flagged; indicators reset after gaps"
+}
