@@ -1,0 +1,20 @@
+{
+  "data_commit": "b0d8b5a19f7fd561be84ab671e39491af224fa40",
+  "rows": 544339,
+  "missing_5s": 3,
+  "capital": 100,
+  "margin_budget": 10,
+  "leverage_ceiling": 100,
+  "margin_mode": "synthetic portfolio",
+  "fee_each_side": 0.00059,
+  "offer_waiver_seconds": 1800,
+  "fee_offer_assumed_not_verified": true,
+  "slippage": 0,
+  "funding": "not modeled; actual settlements absent",
+  "mark": "trade OHLC proxy; no mark or bid/ask",
+  "path": "two OHLC ordering sensitivities",
+  "entry": "first 5s open at bar close+10s; no delayed catch-up",
+  "warmup": "100 consecutive complete bars, max 1000; gap-containing bars discarded",
+  "volume": "aggregated 5s volume, not independently reconciled to native 15m",
+  "open_at_end": "unrealized reported separately"
+}
