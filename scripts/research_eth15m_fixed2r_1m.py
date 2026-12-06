@@ -51,7 +51,7 @@ def load(root):
     return f,pd.DataFrame(coverage)
 def prepare(f):
     bars=f.resample("15min").agg(dict(open="first",high="max",low="min",close="last",volume="sum",time="count"))
-    valid=bars.time.eq(15).to_numpy();ts=bars.index.astype("int64")//10**9
+    valid=bars.time.eq(15).to_numpy();ts=np.array([int(x.timestamp()) for x in bars.index],dtype=np.int64)
     available=set(f.time.to_numpy());events={};last_bad=-1
     for j in range(len(bars)):
         if not valid[j]:last_bad=j;continue
