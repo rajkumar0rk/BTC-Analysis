@@ -1,0 +1,12 @@
+{
+  "data_commit": "b0d8b5a19f7fd561be84ab671e39491af224fa40",
+  "rows": 544339,
+  "simulations": 100,
+  "protection_settings": 24,
+  "hard_tp_control_parity": true,
+  "beats_control_worst_net": 8,
+  "initial_atr": 3,
+  "activation_R": 2,
+  "slippage": 0,
+  "funding": "excluded"
+}
