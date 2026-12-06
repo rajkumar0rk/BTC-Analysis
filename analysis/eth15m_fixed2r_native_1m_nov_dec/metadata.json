@@ -1,0 +1,21 @@
+{
+  "data_commit": "bd05394361404e524ef59bbc0047a00fd7dd1b7d",
+  "native_source": "Delta India exchange public 1m archive and direct endpoint",
+  "native_sha256": "c591611ae02b6f2ab895a255db3969a02a54fe767c6da35b11b0f30db9bfa916",
+  "rows": 45361,
+  "missing": 0,
+  "overlap_verified": 18720,
+  "warmup_rows": 50400,
+  "start_utc": "2026-11-05 00:00:00+00:00",
+  "end_exclusive_utc": "2026-12-06 12:01:00+00:00",
+  "entry_signals": 59,
+  "entry_delay_s": 60,
+  "signal_timeframe": "15m",
+  "execution_timeframe": "1m",
+  "used_5s_data": false,
+  "capital": 100,
+  "fee_gst": 0.00059,
+  "slippage": 0,
+  "funding": "excluded",
+  "liquidation": "synthetic portfolio proxy"
+}

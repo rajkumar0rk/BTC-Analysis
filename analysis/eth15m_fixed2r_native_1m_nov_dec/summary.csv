@@ -1,0 +1,5 @@
+atr,tp_mode,tp_value,trailing,tp_hits,atr_hits,trail_hits,st_hits,preliq_hits,offer,path,trades,wins,losses,win_rate,net,fees,pf,max_closed_dd_pct,liquidations,waived,gap_exposed,open_at_end,open_unrealized,skips
+3.0,R,2.0,False,9,6,0,11,0,True,adverse_first,26,12,14,46.15,147.8052,29.6863,2.054,25.398,0,1,0,False,0.0,7
+3.0,R,2.0,False,9,6,0,11,0,True,favorable_first,26,12,14,46.15,147.8052,29.6863,2.054,25.398,0,1,0,False,0.0,7
+3.0,R,2.0,False,9,6,0,11,0,False,adverse_first,26,12,14,46.15,147.2263,30.2652,2.046,25.716,0,0,0,False,0.0,7
+3.0,R,2.0,False,9,6,0,11,0,False,favorable_first,26,12,14,46.15,147.2263,30.2652,2.046,25.716,0,0,0,False,0.0,7
