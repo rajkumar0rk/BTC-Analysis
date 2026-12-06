@@ -1,14 +1,6 @@
 name: Resume ETH 2024 missing historical data
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '23 * * * *'
-  push:
-    branches: [main]
-    paths:
-      - scripts/retry_eth_2024_gaps.py
-      - scripts/test_retry_eth_2024_gaps.py
-      - .github/workflows/retry-eth-2024-gaps.yml
 permissions:
   contents: write
 concurrency:
