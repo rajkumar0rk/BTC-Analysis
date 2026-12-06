@@ -1,0 +1,32 @@
+{
+  "coverage": {
+    "start": "2026-11-05 00:00:00+00:00",
+    "end_exclusive": "2026-12-06 12:01:00+00:00",
+    "expected_minutes": 45361,
+    "complete_derived_minutes": 45359,
+    "matched_five_second_rows": 544308,
+    "native_minutes": 45361,
+    "pinned_native_minutes": 18720,
+    "native_missing": 0,
+    "download_errors": 0,
+    "overlap_minutes": 45359,
+    "native_ohlcv_mismatches": {
+      "open": 1251,
+      "high": 268,
+      "low": 279,
+      "close": 0,
+      "volume": 0
+    }
+  },
+  "fee": 0.00059,
+  "capital": 100,
+  "margin_budget": 10,
+  "leverage_ceiling": 100,
+  "sl_atr": 3,
+  "tp_R": 2,
+  "slippage": 0,
+  "funding": "excluded",
+  "native_source": "Delta India exchange public 1m archive and direct endpoint",
+  "native_period": "native_full",
+  "notes": "No lookahead; partial 1m buckets dropped in matched comparisons; 5s-derived closed 15m events shared unless explicitly native own signals; OHLC proxies, synthetic liquidation."
+}
