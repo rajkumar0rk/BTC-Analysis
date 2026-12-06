@@ -1,0 +1,16 @@
+{
+  "data_commit": "b0d8b5a19f7fd561be84ab671e39491af224fa40",
+  "rows": 544339,
+  "configurations": 1088,
+  "settings": 272,
+  "baseline_parity": true,
+  "profitable_all_four": 66,
+  "capital": 100,
+  "margin_budget": 10,
+  "leverage_ceiling": 100,
+  "fee_each_side": 0.00059,
+  "slippage": 0,
+  "funding": "excluded",
+  "tp_reference": "nominal ATR stop distance; fixed USD per ETH",
+  "supertrend_reversal": true
+}
