@@ -1,0 +1,19 @@
+{
+  "data_commit": "b0d8b5a19f7fd561be84ab671e39491af224fa40",
+  "original_5s_rows": 544339,
+  "common_5s_rows": 544308,
+  "common_1m_rows": 45359,
+  "removed_5s_rows": 31,
+  "incomplete_minutes": 3,
+  "start_utc": "2026-11-05 00:00:00+00:00",
+  "end_exclusive_utc": "2026-12-06 12:01:00+00:00",
+  "aligned_events": 2723,
+  "aligned_signals": 54,
+  "common_entry_delay_seconds": 60,
+  "original_entry_delay_seconds": 10,
+  "identical_15m_bars": true,
+  "identical_entry_prices": true,
+  "fee_gst": 0.00059,
+  "funding": "excluded",
+  "slippage": 0
+}
