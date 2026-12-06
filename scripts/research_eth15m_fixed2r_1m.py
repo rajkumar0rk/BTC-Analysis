@@ -24,11 +24,15 @@ def load(root):
         assert hashlib.sha256(path.read_bytes()).hexdigest()==sha,path.name
         d=pd.read_csv(path)
         assert len(d)==rows,(path,rows,len(d))
-        d=d[["time","open","high","low","close","volume"]].astype(dict(time="int64"))
-        t=d.time.to_numpy()
+        cols=["time","open","high","low","close","volume"]
+        d=d[cols].apply(pd.to_numeric,errors="raise").astype({k:"float64" for k in cols})
+        assert np.isfinite(d.to_numpy(dtype=np.float64)).all(),path.name
+        assert np.equal(d.time,np.floor(d.time)).all(),path.name
+        d["time"]=d.time.astype("int64")
+        t=d.time.to_numpy(dtype=np.int64)
         assert np.all(t%60==0) and np.all(np.diff(t)>0)
         assert not len(t) or (t[0]>=start and t[-1]<end)
-        assert np.isfinite(d.to_numpy()).all()
+        assert np.isfinite(d.to_numpy(dtype=np.float64)).all()
         assert ((d.low>0)&(d.low<=d[["open","close"]].min(axis=1))&(d.high>=d[["open","close"]].max(axis=1))&(d.volume>=0)).all()
         return d
     for p in sorted((base/"2024_recovery_candidates/ETHUSD").glob("2024-*/manifest.json")):
