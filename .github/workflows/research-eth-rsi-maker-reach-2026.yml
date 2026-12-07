@@ -1,0 +1,288 @@
+name: ETH RSI 2026 maker fee threshold reach audit
+on:
+  push:
+    branches: ['research/eth-rsi-abcd-rerun-20261207']
+    paths: ['.github/workflows/research-eth-rsi-maker-reach-2026.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6 numba==0.61.2
+      - name: Replay with hard holding limits
+        run: |
+          PYTHONPATH=scripts python - <<'PY'
+          import json,inspect
+          from pathlib import Path
+          import numpy as np
+          import research_eth_rsi_abcd_comparable as a
+          n=a.n
+          n.checks()
+          out=Path("scratch/eth_rsi_maker_reach_2026")
+          out.mkdir(parents=True,exist_ok=True)
+          original=n.sim
+          source=inspect.getsource(original.py_func)
+          needle="        o,h,l,c=O[j],H[j],L[j],C[j]"
+          assert source.count(needle)==1
+          # At timeout, close at the actual next 1m open; do not inspect that minute's high/low.
+          modified=source.replace("def sim(O,H,L,C,atr,i,d,risk,style):","def sim(O,H,L,C,atr,i,d,risk,style,max_bars):").replace(needle,needle+"\n        if j-i>=max_bars:return j,o,5,mfe,max(mae,-d*(o-ep))")
+          assert "style,max_bars" in modified
+          ns=dict(original.py_func.__globals__)
+          exec(modified,ns)
+          timed=ns["sim"]
+          # Test timeout on flat synthetic data and same-minute stop precedence before timeout.
+          o=np.full(800,100.); atr=np.ones(60)
+          for minutes in (240,360,720):
+              z=timed(o,o,o,o,atr,0,1,10.,0,minutes)
+              assert z[0]==minutes and z[1]==100. and z[2]==5,z
+          low=o.copy();low[239]=80.
+          assert timed(o,o,low,o,atr,0,1,10.,0,240)[2]==1
+          # All rules frozen before reading results. Completed 15m signals, next 1m open.
+          # B and D use the SAME exit. D's distinct historical entry is a separate baseline.
+          from datetime import datetime
+          import math
+          n.sim=lambda *args:timed(*args,240)
+          LETTERS="EFGHIJKLMNOPQRS"
+          STYLES={"A":"fixed","B":"chandelier","C":"continuation","D":"chandelier"}
+          MONTHS={2024:n.MONTHS24,2025:n.MONTHS25}
+          def entries_new(bars,start,ev):
+              O,H,L,C=bars
+              o,h,l,c,at=n.aggregate(bars,15)
+              _,_,_,hc,_=n.aggregate(bars,60)
+              r=n.q.rsi(c); atr=np.r_[np.nan,at]
+              em=np.r_[np.nan,n.ema(hc,50)]
+              ema20=np.r_[np.nan,n.ema(c,20)]
+              out={x:[] for x in LETTERS}
+              def eligible(i,d):
+                  return (0<i<len(O) and start+i*60>=ev and np.isfinite(atr[i//15]) and atr[i//15]>0
+                          and np.isfinite(em[i//60]) and d*(C[i-1]-em[i//60])>0)
+              def emit(key,i,d,trigger=None):
+                  if eligible(i,d):
+                      # Each entry uses its actual signal time; no delayed retry on a rejected signal.
+                      out[key].append((i,i,d,i if trigger is None else trigger,0.,0.,float(atr[i//15])))
+                      return True
+                  return False
+              # Original threshold cycles and original F pullback-breakout without retest.
+              signals=[]; snapshots={};extra={}
+              for k in range(len(c)):
+                  i=(k+1)*15
+                  snapshots[i]=(float(atr[k+1]) if np.isfinite(atr[k+1]) else None,float(em[i//60]) if np.isfinite(em[i//60]) else None,float(o[k]),float(c[k]))
+                  extra[i]=(None,None,None,float(h[k]),float(l[k]),float(c[k]))
+                  if k==0 or i>=len(O) or start+i*60<ev:continue
+                  d=1 if r[k-1]<=80<r[k] else -1 if r[k-1]>=20>r[k] else 0
+                  if d:signals.append((i,d,float(r[k]),float(h[k]),float(l[k])))
+              for first,d,rs,trigger,level,pull,depth,until,retries in n.q.setup_rows(bars,signals,snapshots,extra):
+                  if depth>=.25 and np.all(d*(r[trigger//15-1:first//15]-50)>0):
+                      if emit("F",first,d,trigger):
+                          out["F"][-1]=(first,first,d,trigger,level,depth,float(atr[first//15]))
+              for z,(trigger,d,rv,hi,lo) in enumerate(signals):
+                  end=signals[z+1][0] if z+1<len(signals) else len(O)
+                  emit("E",trigger,d)
+                  # Long/short symmetry via directional RSI and price.
+                  # G,H,L expire at next extreme crossing or RSI midpoint invalidation.
+                  end_mid=end
+                  for i in range(trigger+15,end,15):
+                      if d*(r[i//15-1]-50)<=0:
+                          end_mid=i;break
+                  dipped=False;gdone=False;ldone=False
+                  for i in range(trigger+15,end_mid,15):
+                      k=i//15-1
+                      cur=50+d*(r[k]-50);prev=50+d*(r[k-1]-50)
+                      if cur<65:dipped=True
+                      if dipped and not gdone and prev<=65<cur:
+                          emit("G",i,d,trigger);gdone=True
+                      if not ldone and d*(c[k-1]-o[k-1])<0 and d*(c[k]-o[k])>0 and d*(c[k]-(h[k-1] if d==1 else l[k-1]))>0:
+                          emit("L",i,d,trigger);ldone=True
+                  # H touch is observed in a 1m candle against EMA known at its open.
+                  # Enter next minute open, not a guessed intraminute limit fill.
+                  for j in range(trigger,min(end_mid,end-1,len(O)-1)):
+                      level=ema20[j//15]
+                      if np.isfinite(level) and L[j]<=level<=H[j]:
+                          if j+1<end_mid:emit("H",j+1,d,trigger)
+                          break
+              # All other strategies use the same 1H EMA50 entry alignment, and symmetric shorts.
+              for d in (1,-1):
+                  rr=50+d*(r-50); pc=d*c; po=d*o
+                  ph=h if d==1 else -l
+                  pl=l if d==1 else -h
+                  # Confirmed pivot pairs for divergence/reversal; 2 bars left and right.
+                  # Use RSI at price pivot, compare consecutive pivots. Confirmation
+                  # requires close above the intervening directional high, within 20 bars.
+                  last_p=None;pending={}
+                  state=0;peak=0.;trough=100.
+                  for k in range(5,len(c)):
+                      i=(k+1)*15
+                      if not np.isfinite(rr[k]) or not np.isfinite(rr[k-1]):continue
+                      if rr[k-1]<=70<rr[k] and pc[k]>max(ph[k-5:k]):emit("I",i,d)
+                      if rr[k-1]<=60<rr[k] and rr[k]-rr[k-3]>=10:emit("J",i,d)
+                      if np.all((rr[k-5:k]>=45)&(rr[k-5:k]<=55)) and rr[k]>60 and pc[k]>max(ph[k-5:k]):emit("K",i,d)
+                      if 40<=rr[k-1]<=50 and rr[k]>50:emit("M",i,d)
+                      if rr[k-1]<=50<rr[k]:emit("P",i,d)
+                      if rr[k-1]<=30<rr[k]:emit("Q",i,d)
+                      if rr[k-1]<=60<rr[k]:emit("S",i,d)
+                      # N Wilder failure swing: below30, recover, pullback holds30,
+                      # then close RSI above first recovery peak. Mirror for short.
+                      x=rr[k]
+                      if x<30:state=1;peak=0.;trough=x
+                      elif state==1 and x>30:state=2;peak=x
+                      elif state==2:
+                          if x>=peak:peak=x
+                          else:state=3;trough=x
+                      elif state==3:
+                          trough=min(trough,x)
+                          if x>peak:
+                              emit("N",i,d);state=0
+                      # Confirmed two-sided pivot: k is the confirmation bar.
+                      p=k-2
+                      if pl[p]<min(pl[p-2:p]) and pl[p]<min(pl[p+1:p+3]) and np.isfinite(rr[p]):
+                          if last_p is not None and p-last_p>=3:
+                              q=last_p
+                              level=float(max(ph[q+1:p])) if p>q+1 else float(ph[q])
+                              if pl[p]>pl[q] and rr[p]<rr[q]:pending["O"]=(level,k+20)
+                              if pl[p]<pl[q] and rr[p]>rr[q]:pending["R"]=(level,k+20)
+                          last_p=p
+                      for key,(level,expiry) in list(pending.items()):
+                          if k>expiry:del pending[key]
+                          elif pc[k]>level:
+                              emit(key,i,d);del pending[key]
+              for key,events in out.items():
+                  # At most one entry per timestamp; opposing simultaneous signals skip.
+                  seen={}
+                  for e in events:seen.setdefault(e[1],[]).append(e)
+                  out[key]=[v[0] for i,v in sorted(seen.items()) if len({e[2] for e in v})==1]
+                  assert all(eligible(e[1],e[2]) for e in out[key])
+              return atr,out
+          import itertools,csv
+          from numba import njit
+          # Stage 1: fixed targets across six stop sizes and five risk/reward ratios.
+          # Stage 2: trailing exit across six stop sizes, five activations and four distances.
+          # Each tests no protection and three breakeven thresholds; no selection using future bars.
+          SL=(.5,1.,1.5,2.,3.,4.)
+          RR=(.5,1.,1.5,2.,3.)
+          DIST=(.5,1.,1.5,2.)
+          BE=(0.,.5,.75,1.)
+          plans=[(0,s,t,0.,b) for s,t,b in itertools.product(SL,RR,BE)]+[(1,s,t,x,b) for s,t,x,b in itertools.product(SL,RR,DIST,BE)]
+          assert len(plans)==600
+          @njit
+          def runtrade(O,H,L,C,i,d,risk,mode,rr,dist,be):
+              ep=O[i];stop=ep-d*risk;best=ep;armed=False;hit=False
+              mf=.000236
+              required=ep*2*mf/(1-d*mf)
+              target=ep+d*rr*risk
+              lock=ep*(d+n.FEE)/(d-n.FEE)
+              lock=math.ceil(lock/n.TICK)*n.TICK if d==1 else math.floor(lock/n.TICK)*n.TICK
+              # Gap exits use observed open. Stops and targets use the same Color path.
+              for j in range(i,min(len(O),i+241)):
+                  o,h,l,c=O[j],H[j],L[j],C[j]
+                  hit=hit or d*(o-ep)>=required
+                  if j-i>=240:return j,o,5,hit
+                  if d*(o-stop)<=0:return j,o,2 if armed else 1,hit
+                  if mode==0 and d*(o-target)>=0:return j,o,6,hit
+                  if d*(o-best)>0:best=o
+                  if be>0 and d*(best-ep)>=be*risk and d*(best-lock)>=0 and d*(lock-stop)>0:stop=lock
+                  if mode==1 and d*(best-target)>=0:armed=True
+                  if armed and d*(best-d*dist-stop)>0:stop=best-d*dist
+                  if d*(o-stop)<=0:return j,o,2 if armed else 1,hit
+                  seq=(o,l,h,c) if c>o or (c==o and o-l<=h-o) else (o,h,l,c)
+                  for k in range(3):
+                      x,z=seq[k],seq[k+1]
+                      if d*(z-x)<0:
+                          if d*(z-stop)<=0:return j,stop,2 if armed else 1,hit
+                      elif d*(z-x)>0:
+                          if mode==0 and d*(z-target)>=0:return j,target,6,hit or d*(target-ep)>=required
+                          hit=hit or d*(z-ep)>=required
+                          if d*(z-best)>0:best=z
+                          if be>0 and d*(best-ep)>=be*risk and d*(best-lock)>=0 and d*(lock-stop)>0:stop=lock
+                          if mode==1 and d*(best-target)>=0:armed=True
+                          if armed and d*(best-d*dist-stop)>0:stop=best-d*dist
+              return len(O)-1,C[-1],4,hit
+          @njit
+          def replay_grid(O,H,L,C,events,month_idx,plan_array):
+              # Per-plan monthly net, stressed net, trades, wins, gross gain/loss, drawdown.
+              result=np.zeros((len(plan_array),11,9))
+              for p in range(len(plan_array)):
+                  mode,sl,rr,dist,be=plan_array[p];free=0
+                  eq=peak=dd=0.
+                  for k in range(len(events)):
+                      first,i,d,at=events[k]
+                      first=int(first);i=int(i);d=int(d)
+                      if first<free or i<free:continue
+                      risk=math.ceil(sl*at/n.TICK)*n.TICK
+                      distance=math.ceil(dist*at/n.TICK)*n.TICK
+                      j,x,reason,hit=runtrade(O,H,L,C,i,d,risk,int(mode),rr,distance,be)
+                      free=j+1
+                      net=(d*(x-O[i])-(x+O[i])*n.FEE)*.05
+                      m=month_idx[i]
+                      result[p,m,0]+=1
+                      result[p,m,1]+=hit
+                      result[p,m,2]+=net<0
+                      result[p,m,3]+=hit and net<0
+                      result[p,m,4]+=reason==1
+                      result[p,m,5]+=reason==1 and hit
+                      result[p,m,6]+=reason==5
+                      result[p,m,7]+=reason==5 and hit
+                      result[p,m,8]+=net
+              return result
+          # Same grid trade path, only observation added.
+          o=np.full(300,100.);h=o.copy();l=o.copy()
+          assert runtrade(o,h,l,o,0,1,2.,0,1.,0.,0.)==(240,100.,5,False)
+          h[0]=100.1;l[0]=97.
+          assert runtrade(o,h,l,o,0,1,2.,0,1.,0.,0.)==(0,98.,1,False)
+          h=o.copy();l=o.copy();h[0]=100.1;l[1]=97.
+          assert runtrade(o,h,l,o,0,1,2.,0,1.,0.,0.)==(1,98.,1,True)
+          months=[f"2026-{m:02d}" for m in range(1,12)]
+          bars,start,end,ev=n.segment(months,"2025-12")
+          assert n.dt(end).isoformat().startswith("2026-11-18T00:00")
+          atr,entries=entries_new(bars,start,ev)
+          aa,base=n.entries(bars,start,ev);ab,cycles=a.swing_events(bars,start,ev)
+          assert np.allclose(aa,atr,equal_nan=True) and np.allclose(ab,atr,equal_nan=True)
+          def native_report(key,ts):
+              ts=[t for t in ts if t["entry_utc"][:7] in months[:10]]
+              def hit(t):
+                  f=.000236;d=t["side"];ep=t["entry_price"]
+                  return max(t["mfe"],d*(t["exit_price"]-ep))>=ep*2*f/(1-d*f)-1e-9
+              loss=[t for t in ts if t["net"]<0];sl=[t for t in ts if t["reason"]==1]
+              print("NATIVE",json.dumps(dict(key=key,trades=len(ts),hit=sum(map(hit,ts)),losses=len(loss),losses_hit=sum(map(hit,loss)),initial_or_protection_stop=len(sl),initial_or_protection_stop_hit=sum(map(hit,sl)),net=sum(t["net"]*.05 for t in ts))),flush=True)
+          for v in "ABC":native_report("BASE-"+v,n.replay(bars,start,end,atr,base,STYLES[v],4.))
+          native_report("BASE-D",a.replay_d(bars,start,end,atr,cycles))
+          for key,events in entries.items():
+              for v in "ABC":native_report(key+"-"+v,n.replay(bars,start,end,atr,events,STYLES[v],4.))
+          O,H,L,C=bars
+          idx=np.full(len(O),-1,np.int64)
+          for i in range(len(O)):
+              mo=n.dt(start+i*60).strftime("%Y-%m")
+              if mo in months:idx[i]=months.index(mo)
+          pa=np.array(plans,dtype=float)
+          rows=[]
+          for key,events in entries.items():
+              es=np.asarray([(x[0],x[1],x[2],x[6]) for x in events],dtype=float).reshape(-1,4)
+              assert all(idx[int(e[1])]>=0 for e in es)
+              result=replay_grid(O,H,L,C,es,idx,pa)
+              for p,(mode,sl,rr,dist,be) in enumerate(plans):
+                  v=result[p,:10].sum(axis=0)
+                  row=dict(entry=key,exit="fixed" if mode==0 else "trailing",sl_atr=sl,target_or_activation_r=rr,trail_atr=dist,breakeven_r=be,trades=int(v[0]),hit=int(v[1]),losses=int(v[2]),losses_hit=int(v[3]),stop_exits=int(v[4]),stop_exits_hit=int(v[5]),timeouts=int(v[6]),timeouts_hit=int(v[7]),net=float(v[8]))
+                  assert row["hit"]<=row["trades"] and row["losses_hit"]<=row["losses"] and row["stop_exits_hit"]<=row["stop_exits"]
+                  rows.append(row)
+          assert len(rows)==9000 and sum(x["net"]>0 for x in rows)==109
+          for row in rows:
+              if (row["entry"],row["exit"],row["sl_atr"],row["target_or_activation_r"],row["trail_atr"],row["breakeven_r"]) in [("F","fixed",1.5,1.5,0.,0.),("E","trailing",1.5,3.,.5,0.),("E","trailing",1.5,1.5,.5,0.),("N","trailing",4.,2.,1.,0.)]:
+                  print("CANDIDATE",json.dumps(row),flush=True)
+          for key in LETTERS:
+              sub=[r for r in rows if r["entry"]==key]
+              print("GRID_FAMILY",json.dumps(dict(entry=key,configuration_trade_observations=sum(r["trades"] for r in sub),hit=sum(r["hit"] for r in sub),losses=sum(r["losses"] for r in sub),losses_hit=sum(r["losses_hit"] for r in sub),stop_exits=sum(r["stop_exits"] for r in sub),stop_exits_hit=sum(r["stop_exits_hit"] for r in sub))),flush=True)
+          (out/"results.json").write_text(json.dumps(rows,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eth-rsi-maker-reach-2026-full
+          path: scratch/eth_rsi_maker_reach_2026
+          if-no-files-found: error
