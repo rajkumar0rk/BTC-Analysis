@@ -1,0 +1,111 @@
+name: ETH RSI A B C D 4h weekday comparison
+on:
+  push:
+    branches: ['research/eth-rsi-abcd-rerun-20261207']
+    paths: ['.github/workflows/research-eth-rsi-4h-weekdays.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6 numba==0.61.2
+      - name: Replay with hard holding limits
+        run: |
+          PYTHONPATH=scripts python - <<'PY'
+          import json,inspect
+          from pathlib import Path
+          import numpy as np
+          import research_eth_rsi_abcd_comparable as a
+          n=a.n
+          n.checks()
+          out=Path("scratch/eth_rsi_4h_weekdays")
+          out.mkdir(parents=True,exist_ok=True)
+          original=n.sim
+          source=inspect.getsource(original.py_func)
+          needle="        o,h,l,c=O[j],H[j],L[j],C[j]"
+          assert source.count(needle)==1
+          # At timeout, close at the actual next 1m open; do not inspect that minute's high/low.
+          modified=source.replace("def sim(O,H,L,C,atr,i,d,risk,style):","def sim(O,H,L,C,atr,i,d,risk,style,max_bars):").replace(needle,needle+"\n        if j-i>=max_bars:return j,o,5,mfe,max(mae,-d*(o-ep))")
+          assert "style,max_bars" in modified
+          ns=dict(original.py_func.__globals__)
+          exec(modified,ns)
+          timed=ns["sim"]
+          # Test timeout on flat synthetic data and same-minute stop precedence before timeout.
+          o=np.full(800,100.); atr=np.ones(60)
+          for minutes in (240,360,720):
+              z=timed(o,o,o,o,atr,0,1,10.,0,minutes)
+              assert z[0]==minutes and z[1]==100. and z[2]==5,z
+          low=o.copy();low[239]=80.
+          assert timed(o,o,low,o,atr,0,1,10.,0,240)[2]==1
+          from datetime import datetime, timezone, timedelta
+          IST=timezone(timedelta(hours=5,minutes=30))
+          def weekday(start,i):
+              return datetime.fromtimestamp(start+i*60,IST).weekday()<5
+          assert not weekday(int(datetime(2025,1,3,18,30,tzinfo=timezone.utc).timestamp()),0)
+          assert weekday(int(datetime(2025,1,5,18,30,tzinfo=timezone.utc).timestamp()),0)
+          original_replay=n.replay
+          original_d=a.replay_d
+          src=inspect.getsource(original_replay)
+          needle="        if first<free or i<free:continue"
+          assert src.count(needle)==1
+          abcns=dict(original_replay.__globals__,weekday=weekday)
+          exec(src.replace(needle,needle+"\n        if not weekday(start,i):continue"),abcns)
+          weekday_replay=abcns["replay"]
+          src=inspect.getsource(original_d)
+          needle="        if not options:continue"
+          assert src.count(needle)==1
+          dns=dict(original_d.__globals__,weekday=weekday)
+          exec(src.replace(needle,"        options=[opt for opt in options if weekday(start,opt[0])]\n"+needle),dns)
+          weekday_d=dns["replay_d"]
+          limits=("all_days","weekdays_IST")
+          months={2024:n.MONTHS24,2025:n.MONTHS25}
+          results={h:{v:{y:[] for y in months} for v in "ABCD"} for h in limits}
+          for year,ms,prior in [(2024,["2024-05"],"2024-04"),(2024,["2024-10","2024-11","2024-12"],"2024-09"),(2025,n.MONTHS25,"2024-12")]:
+              bars,start,end,ev=n.segment(ms,prior)
+              atr,events=n.entries(bars,start,ev)
+              aa,cycles=a.swing_events(bars,start,ev)
+              assert np.allclose(aa,atr,equal_nan=True)
+              for h in limits:
+                  n.sim=lambda *args:timed(*args,240)
+                  abcns["sim"]=n.sim
+                  replay=original_replay if h=="all_days" else weekday_replay
+                  replay_d=original_d if h=="all_days" else weekday_d
+                  for v,mode in zip("ABC",("fixed","chandelier","continuation")):
+                      results[h][v][year].extend(replay(bars,start,end,atr,events,mode,4.))
+                  results[h]["D"][year].extend(replay_d(bars,start,end,atr,cycles))
+          for h,versions in results.items():
+              for v,years in versions.items():
+                  alltrades=[]
+                  for y,ts in years.items():
+                      alltrades.extend(ts)
+                      s=n.summary(ts,months[y])
+                      s["net_usd_5lots"]=s["net"]*.05
+                      s["timeout_trades"]=sum(t["reason"]==5 for t in ts)
+                      s["timeout_net_usd"]=sum(t["net"] for t in ts if t["reason"]==5)*.05
+                      print("YEAR",json.dumps(dict(hours=4,day_filter=h,version=v,year=y,**s),allow_nan=False),flush=True)
+                  s=n.summary(alltrades,months[2024]+months[2025])
+                  from datetime import datetime
+                  holds=[(datetime.fromisoformat(t["exit_utc"])-datetime.fromisoformat(t["entry_utc"])).total_seconds()/3600 for t in alltrades]
+                  assert all(x<=4+1e-8 for x in holds)
+                  if h=="weekdays_IST":
+                      assert all(datetime.fromisoformat(t["entry_utc"]).astimezone(IST).weekday()<5 for t in alltrades)
+                  s["weekend_entries"]=sum(datetime.fromisoformat(t["entry_utc"]).astimezone(IST).weekday()>=5 for t in alltrades)
+                  s["weekend_exits"]=sum(datetime.fromisoformat(t["exit_utc"]).astimezone(IST).weekday()>=5 for t in alltrades)
+                  s.update(net_usd_5lots=s["net"]*.05,dd_usd_5lots=s["dd"]*.05,timeout_trades=sum(t["reason"]==5 for t in alltrades),timeout_net_usd=sum(t["net"] for t in alltrades if t["reason"]==5)*.05,max_hold_hours=max(holds,default=0),mean_hold_hours=float(np.mean(holds)) if holds else 0,negative_months=sum(x<0 for x in s["monthly"].values()))
+                  print("RESULT",json.dumps(dict(hours=4,day_filter=h,version=v,**s),allow_nan=False),flush=True)
+                  (out/f"{v}_{h}.json").write_text(json.dumps(dict(summary=s,trades=alltrades),allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eth-rsi-4h-weekdays-full
+          path: scratch/eth_rsi_4h_weekdays
+          if-no-files-found: error
