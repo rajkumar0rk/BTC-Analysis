@@ -1,0 +1,88 @@
+name: ETH RSI A B C D 2024 2025 fresh audit
+on:
+  push:
+    branches: ['research/eth-rsi-abcd-rerun-20261207']
+    paths: ['.github/workflows/research-eth-rsi-abcd-rerun-20261207.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6 numba==0.61.2
+      - name: Frozen strategy replay and gap-aware diagnostic
+        run: |
+          PYTHONPATH=scripts python - <<'PY'
+          import json
+          from pathlib import Path
+          import numpy as np
+          import research_eth_rsi_abcd_comparable as a
+          n=a.n
+          n.checks()
+          out=Path("scratch/eth_rsi_rerun")
+          out.mkdir(parents=True,exist_ok=True)
+          months24=[f"2024-{m:02d}" for m in range(2,13)]
+          months25=n.MONTHS25
+          quantity=.05
+          def replay(bars,start,end,ev):
+              atr,events=n.entries(bars,start,ev)
+              aa,cycles=a.swing_events(bars,start,ev)
+              assert np.allclose(aa,atr,equal_nan=True)
+              rows={v:n.replay(bars,start,end,atr,events,mode,4.) for v,mode in zip("ABC",("fixed","chandelier","continuation"))}
+              rows["D"]=a.replay_d(bars,start,end,atr,cycles)
+              return rows
+          def extend(dst,src):
+              for v in "ABCD":dst[v].extend(src[v])
+          def report(label,rows,months):
+              for v,ts in rows.items():
+                  s=n.summary(ts,months)
+                  s["net_usd_at_fixed_5_lots"]=s["net"]*quantity
+                  s["fee_usd"]=sum(t["fee"] for t in ts)*quantity
+                  s["boundary_exit_count"]=sum(t["reason"]==4 for t in ts)
+                  s["boundary_exit_net_points"]=sum(t["net"] for t in ts if t["reason"]==4)
+                  s["loss_months"]=sum(p<0 for p in s["monthly"].values())
+                  s["zero_months"]=sum(p==0 for p in s["monthly"].values())
+                  print("RESULT",json.dumps(dict(scope=label,version=v,**s),allow_nan=False),flush=True)
+                  (out/f"{label}_{v}.json").write_text(json.dumps(dict(summary=s,trades=ts),allow_nan=False))
+          frozen={v:[] for v in "ABCD"}
+          for ms,prior in [(["2024-05"],"2024-04"),(["2024-10","2024-11","2024-12"],"2024-09")]:
+              extend(frozen,replay(*n.segment(ms,prior)))
+          report("2024_complete_months",frozen,n.MONTHS24)
+          report("2025_complete",replay(*n.segment(months25,"2024-12")),months25)
+          # Distinct diagnostic: never forward-fill or trade across missing candles.
+          # Reset after each gap, require 7 days of warmup, align complete hourly bars.
+          data=np.concatenate([n.loadmonth(m) for m in months24])
+          assert np.all(np.diff(data[:,0])>0)
+          blocks=np.split(data,np.flatnonzero(np.diff(data[:,0])!=60)+1)
+          gap={v:[] for v in "ABCD"}
+          scored=0; used=0
+          coverage={m:0 for m in months24}
+          for block in blocks:
+              b=block[block[:,0]%60==0]
+              if not len(b):continue
+              start=((int(b[0,0])+3599)//3600)*3600
+              end=((int(b[-1,0])+60)//3600)*3600
+              b=b[(b[:,0]>=start)&(b[:,0]<end)]
+              ev=start+7*86400
+              if end-ev<3600:continue
+              assert len(b)==(end-start)//60 and np.all(np.diff(b[:,0])==60)
+              extend(gap,replay(b[:,1:].T.copy(),start,end,ev))
+              scored+=(end-ev)//60;used+=1
+              for t in b[b[:,0]>=ev,0]:
+                  coverage[n.dt(int(t)).strftime("%Y-%m")]+=1
+          print("GAP_COVERAGE",json.dumps(dict(observed_minutes=len(data),contiguous_blocks=len(blocks),used_blocks=used,scored_minutes=scored,scored_minutes_by_month=coverage)),flush=True)
+          report("2024_gap_reset_diagnostic",gap,months24)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eth-rsi-abcd-rerun-20261207
+          path: scratch/eth_rsi_rerun
+          if-no-files-found: error
