@@ -235,8 +235,8 @@ jobs:
           # Same grid trade path, only observation added.
           o=np.full(300,100.);h=o.copy();l=o.copy()
           assert runtrade(o,h,l,o,0,1,2.,0,1.,0.,0.)==(240,100.,5,False)
-          h[0]=100.1;l[0]=97.
-          assert runtrade(o,h,l,o,0,1,2.,0,1.,0.,0.)==(0,98.,1,False)
+          h[0]=100.1;l[0]=97.;close=o.copy();close[0]=100.01
+          assert runtrade(o,h,l,close,0,1,2.,0,1.,0.,0.)==(0,98.,1,False)
           h=o.copy();l=o.copy();h[0]=100.1;l[1]=97.
           assert runtrade(o,h,l,o,0,1,2.,0,1.,0.,0.)==(1,98.,1,True)
           months=[f"2026-{m:02d}" for m in range(1,12)]
