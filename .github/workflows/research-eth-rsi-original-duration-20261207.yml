@@ -1,0 +1,63 @@
+name: ETH RSI original holding duration audit
+on:
+  push:
+    branches: ['research/eth-rsi-abcd-rerun-20261207']
+    paths: ['.github/workflows/research-eth-rsi-original-duration-20261207.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6 numba==0.61.2
+      - name: Replay original and audit holding times
+        run: |
+          PYTHONPATH=scripts python - <<'PY'
+          import json
+          from datetime import datetime, timezone, timedelta
+          from pathlib import Path
+          import numpy as np
+          import research_eth_rsi14_native as n
+          IST=timezone(timedelta(hours=5,minutes=30))
+          n.checks()
+          groups={2024:[],2025:[],2026:[]}
+          for year,months,prior in [(2024,["2024-05"],"2024-04"),(2024,["2024-10","2024-11","2024-12"],"2024-09"),(2025,n.MONTHS25,"2024-12"),(2026,[f"2026-{m:02d}" for m in range(1,11)],"2025-12")]:
+              bars,start,end,ev=n.segment(months,prior)
+              atr,events=n.entries(bars,start,ev)
+              events=[e for e in events if n.dt(start+e[1]*60).astimezone(IST).weekday()<5]
+              for t in n.replay(bars,start,end,atr,events,"chandelier",4.):
+                  t["year"]=year
+                  t["duration_minutes"]=int((datetime.fromisoformat(t["exit_utc"])-datetime.fromisoformat(t["entry_utc"])).total_seconds()/60)
+                  t["pnl_usd"]=t["net"]*.05
+                  assert t["duration_minutes"]>=0
+                  groups[year].append(t)
+          expected={2024:7.651602025000011,2025:91.75235550000016,2026:17.85896265000006}
+          for year,ts in groups.items():
+              assert abs(sum(t["pnl_usd"] for t in ts)-expected[year])<1e-6
+          alltrades=sum(groups.values(),[])
+          assert len(alltrades)==86
+          for year,ts in list(groups.items())+[("all",alltrades)]:
+              durations=np.array([t["duration_minutes"] for t in ts])
+              stats=dict(year=year,trades=len(ts),net=sum(t["pnl_usd"] for t in ts),mean_minutes=float(durations.mean()),median_minutes=float(np.median(durations)),p90_minutes=float(np.percentile(durations,90)),max_minutes=int(durations.max()))
+              print("SUMMARY",json.dumps(stats),flush=True)
+              for t in sorted(ts,key=lambda t:t["duration_minutes"],reverse=True)[:5 if year=="all" else 1]:
+                  print("LONGEST",json.dumps(dict(scope=year,**t)),flush=True)
+              for lo,hi in [(0,60),(60,120),(120,240),(240,360),(360,720),(720,1440),(1440,2880),(2880,None)]:
+                  bucket=[t for t in ts if t["duration_minutes"]>=lo and (hi is None or t["duration_minutes"]<hi)]
+                  print("BUCKET",json.dumps(dict(year=year,lo=lo,hi=hi,trades=len(bucket),wins=sum(t["pnl_usd"]>0 for t in bucket),losses=sum(t["pnl_usd"]<0 for t in bucket),net=sum(t["pnl_usd"] for t in bucket))),flush=True)
+          out=Path("scratch/eth_rsi_original_duration");out.mkdir(parents=True,exist_ok=True)
+          (out/"trades.json").write_text(json.dumps(alltrades,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eth-rsi-original-duration
+          path: scratch/eth_rsi_original_duration
+          if-no-files-found: error
