@@ -1,0 +1,162 @@
+name: Research RSI EMA20 retest
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/research-rsi-ema20-retest.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            data/delta_india/ETHUSD/1m
+            data/delta_india/2024_recovery_candidates/ETHUSD
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy pandas
+      - name: Native Delta ETHUSD 1m replay
+        shell: bash
+        run: |
+          mkdir -p results
+          cat > /tmp/rsi_retest.py <<'PY'
+          import numpy as np, pandas as pd, json, hashlib, itertools
+          from pathlib import Path
+          base=Path("data/delta_india")
+          frames=[]
+          coverage=[]
+          def read(path,sha,expected,month,actual):
+              assert hashlib.sha256(path.read_bytes()).hexdigest()==sha, path
+              d=pd.read_csv(path)
+              assert len(d)==actual
+              coverage.append(dict(month=month,expected=expected,observed=len(d),complete=len(d)==expected))
+              if len(d):
+                  frames.append(d[["time","open","high","low","close"]])
+          for p in sorted((base/"2024_recovery_candidates/ETHUSD").glob("2024-*/manifest.json")):
+              m=json.loads(p.read_text())
+              z=next(x for x in m["series"] if x["series"]=="trade_1m")
+              read(p.parent/z["file"],z["sha256"],z["expected"],m["month"],z["observed"])
+          root=base/"ETHUSD/1m"
+          for z in json.loads((root/"manifest.json").read_text())["partitions"]:
+              if z["file"].startswith("2025-"):
+                  read(root/z["file"],z["sha256_gzip"],z["expected_minutes"],z["file"][:7],z["observed_candles"])
+          d=pd.concat(frames,ignore_index=True).sort_values("time").reset_index(drop=True)
+          assert not d.time.duplicated().any()
+          d.index=pd.to_datetime(d.time,unit="s",utc=True)
+          t,o,h,l,c=(d[x].to_numpy() for x in ("time","open","high","low","close"))
+          assert np.all(np.isfinite(d.to_numpy())) and np.all(l>0) and np.all(h>=np.maximum(o,c)) and np.all(l<=np.minimum(o,c))
+          month=d.index.strftime("%Y-%m").to_numpy()
+          year=d.index.year.to_numpy()
+          complete={x["month"] for x in coverage if x["complete"]}
+          pd.DataFrame(coverage).to_csv("results/coverage.csv",index=False)
+          def rsi(s):
+              a=s.diff().to_numpy(); u=np.maximum(a,0); v=np.maximum(-a,0)
+              out=np.full(len(a),np.nan)
+              if len(a)>14:
+                  g=np.mean(u[1:15]); q=np.mean(v[1:15])
+                  for j in range(14,len(a)):
+                      if j>14:
+                          g=(13*g+u[j])/14; q=(13*q+v[j])/14
+                      out[j]=50 if g==q==0 else (100 if q==0 else 100-100/(1+g/q))
+              return out
+          def features(tf):
+              b=d.resample(f"{tf}min").agg(close=("close","last"),count=("time","count"))
+              b["ema"]=np.nan;b["rsi"]=np.nan
+              valid=b["count"].eq(tf)
+              for _,g in b[valid].groupby((~valid).cumsum()[valid]):
+                  b.loc[g.index,"ema"]=g.close.ewm(span=20,adjust=False,min_periods=20).mean()
+                  b.loc[g.index,"rsi"]=rsi(g.close)
+              b["prior"]=b.rsi.shift()
+              b.index=b.index+pd.Timedelta(minutes=tf)
+              return b
+          def candidates(b,tf,threshold,mode):
+              results=[]; pending=0; expiry=0; ema=np.nan
+              # A fresh momentum cross arms one retest for at most 8 signal bars.
+              # EMA is held at last completed bar, never using current bar close.
+              events={int(k.timestamp()): (float(v.ema),float(v.rsi),float(v.prior),float(v.close)) for k,v in b.iterrows()}
+              for i in range(len(t)):
+                  if i and t[i]-t[i-1]!=60:
+                      pending=0;ema=np.nan
+                  if t[i] in events:
+                      ema,r,p,cl=events[t[i]]
+                      if not np.isfinite(ema+r+p):
+                          pending=0
+                      else:
+                          if pending and ((pending==1 and r<50) or (pending==-1 and r>50)):pending=0
+                          if p<threshold<=r and cl>ema:pending=1;expiry=t[i]+8*tf*60
+                          elif p>100-threshold>=r and cl<ema:pending=-1;expiry=t[i]+8*tf*60
+                  if not pending or t[i]>=expiry or not np.isfinite(ema):continue
+                  s=pending
+                  touch=(o[i]>=ema and l[i]<=ema) if s==1 else (o[i]<=ema and h[i]>=ema)
+                  if not touch:continue
+                  if mode=="touch":
+                      results.append((i,s,float(ema),True));pending=0
+                  elif s*(c[i]-ema)>0 and i+1<len(t) and t[i+1]-t[i]==60:
+                      results.append((i+1,s,float(o[i+1]),False));pending=0
+              return results
+          FEE=.00059; Q=.05; LEV=10
+          summaries=[]; monthrows=[]; ledger=[]
+          def replay(events,tf,threshold,mode,sl,rr,yr):
+              wallet=100.; peak=100.; dd=0.; last=-1; trades=[]
+              for i,s,entry,touch in events:
+                  if year[i]!=yr or i<=last or wallet<entry*Q/LEV+entry*Q*FEE:continue
+                  stop=entry*(1-s*sl); target=entry*(1+s*sl*rr)
+                  j=i; px=entry; reason="time"
+                  for j in range(i,min(len(t),i+241)):
+                      if j>i and (t[j]-t[j-1]!=60 or year[j]!=yr):
+                          if year[j]!=yr:
+                              j-=1;px=c[j];reason="year_end"
+                          else:
+                              px=o[j];reason="gap"
+                          break
+                      if j>i:
+                          if s*(o[j]-stop)<=0: px=o[j];reason="stop_gap";break
+                          if s*(o[j]-target)>=0:px=o[j];reason="target_gap";break
+                      hitstop=l[j]<=stop if s==1 else h[j]>=stop
+                      hittarget=h[j]>=target if s==1 else l[j]<=target
+                      if hitstop:px=stop;reason="stop";break
+                      # On an intraminute touch, favourable high/low may precede entry.
+                      # Only credit a target on entry minute if the close proves it.
+                      if hittarget and (not(touch and j==i) or s*(c[j]-target)>=0):
+                          px=target;reason="target";break
+                      px=c[j]
+                  fee=Q*(entry+px)*FEE;net=Q*s*(px-entry)-fee
+                  wallet+=net;peak=max(peak,wallet);dd=max(dd,(peak-wallet)/peak*100)
+                  last=j;trades.append(dict(month=month[j],entry_time=int(t[i]),exit_time=int(t[j]),side=s,entry=entry,exit=px,net=net,fee=fee,reason=reason))
+              key=dict(year=yr,tf=tf,rsi_upper=threshold,rsi_lower=100-threshold,entry_mode=mode,stop_pct=sl*100,rr=rr)
+              a=pd.DataFrame(trades,columns=["month","entry_time","exit_time","side","entry","exit","net","fee","reason"])
+              vals=a.net.to_numpy(); pos=vals[vals>0].sum();neg=-vals[vals<0].sum()
+              ms=a.groupby("month").net.sum().to_dict()
+              eligible=sorted(x for x in complete if x.startswith(str(yr)))
+              allmonths=sorted(x["month"] for x in coverage if x["month"].startswith(str(yr)))
+              for m in allmonths:
+                  g=a[a.month==m]
+                  monthrows.append(dict(**key,month=m,complete=m in complete,trades=len(g),wins=int((g.net>0).sum()),net=round(g.net.sum(),6)))
+              summaries.append(dict(**key,trades=len(a),win_rate=round(100*(vals>0).mean(),2) if len(a) else 0,net=round(wallet-100,6),fee=round(a.fee.sum(),6),pf=round(pos/neg,4) if neg else None,closed_dd_pct=round(dd,3),positive_complete_months=sum(ms.get(m,0)>0 for m in eligible),complete_months=len(eligible),positive_observed_months=sum(ms.get(m,0)>0 for m in allmonths),observed_months=len(allmonths),worst_complete_month=min((ms.get(m,0) for m in eligible),default=None),gap_trades=int((a.reason=="gap").sum())))
+              ledger.extend(dict(**key,**x) for x in trades)
+          for tf in [15,60]:
+              b=features(tf)
+              for threshold,mode in itertools.product([70,80],["touch","reclaim"]):
+                  ev=candidates(b,tf,threshold,mode)
+                  for sl,rr,yr in itertools.product([.005,.01],[1,2,3],[2024,2025]):
+                      replay(ev,tf,threshold,mode,sl,rr,yr)
+          s=pd.DataFrame(summaries)
+          s.to_csv("results/summary.csv",index=False)
+          pd.DataFrame(monthrows).to_csv("results/monthly.csv",index=False)
+          pd.DataFrame(ledger).to_csv("results/trades.csv.gz",index=False,compression="gzip")
+          print("COVERAGE",pd.DataFrame(coverage).to_string(index=False))
+          print("2025 RESULTS",s[s.year==2025].sort_values(["positive_complete_months","net"],ascending=False).to_string(index=False))
+          print("2024 RESULTS",s[s.year==2024].sort_values(["positive_complete_months","net"],ascending=False).to_string(index=False))
+          print("LIMITATIONS: isolated 10x margin proxy; fixed 0.05 ETH, 100 USD per year; fees+GST both sides; no funding, mark liquidation, slippage or offer; gap exit at observed open; closed equity drawdown; 2024 incomplete months flagged; no live changes.")
+          PY
+          python -u /tmp/rsi_retest.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rsi-ema20-retest-results
+          path: results/
+          if-no-files-found: error
