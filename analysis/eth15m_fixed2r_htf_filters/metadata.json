@@ -1,0 +1,25 @@
+{
+  "data_commit": "f04e09606c2e8f8eb79b85efb44682b640a4ee02",
+  "versions": {
+    "A": "original",
+    "B": "1h_supertrend",
+    "C": "4h_supertrend",
+    "D": "1h_and_4h_supertrend",
+    "E": "1h_and_4h_ema50"
+  },
+  "baseline_parity_cases": 20,
+  "native_1m_only": true,
+  "no_parameter_search": true,
+  "closed_htf_bars": true,
+  "missing_htf_reject": true,
+  "capital": 100,
+  "margin_budget": 10,
+  "leverage_ceiling": 100,
+  "stop_atr": 3,
+  "tp_R": 2,
+  "fee_gst": 0.00059,
+  "entry_delay_s": 60,
+  "funding": "excluded",
+  "slippage": 0,
+  "notes": "Fresh months are independent wallets, not compounded performance. Mark-to-market proxy adds unrealized P&L before hypothetical exit fee. Annual 2026 ends Nov17 to match original; recent test separate overlapping interval. Missing months flagged; selection in-sample."
+}
