@@ -1,0 +1,134 @@
+name: ETH RSI gap-free weekday entries IST
+on:
+  push:
+    branches: ['research/eth-rsi-abcd-rerun-20261207']
+    paths: ['.github/workflows/research-eth-rsi-loss-reduction-gapfree-weekdays-20261207.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6 numba==0.61.2
+      - name: Risk sweep
+        run: |
+          PYTHONPATH=scripts python - <<'PY'
+          import json, math, itertools
+          from datetime import timezone, timedelta
+          IST=timezone(timedelta(hours=5,minutes=30))
+          from pathlib import Path
+          import numpy as np
+          from numba import njit
+          import research_eth_rsi14_native as n
+          FEE=n.FEE
+          TICK=n.TICK
+          @njit
+          def sim(O,H,L,C,atr,rsi,i,d,risk,protect,hold,weak):
+              ep=O[i];stop=ep-d*risk;act=ep+d*3*risk;best=ep;armed=False
+              mfe=mae=0.
+              lock=ep*(d+FEE)/(d-FEE)
+              lock=math.ceil(lock/TICK)*TICK if d==1 else math.floor(lock/TICK)*TICK
+              for j in range(i,len(O)):
+                  o,h,l,c=O[j],H[j],L[j],C[j]
+                  if d*(o-stop)<=0:return j,o,2 if armed else 1,mfe,mae
+                  if j>i and hold>0 and j-i>=hold:return j,o,5,mfe,mae
+                  if j>i and weak and j%15==0 and np.isfinite(rsi[j//15]) and d*(rsi[j//15]-50)<=0:return j,o,6,mfe,mae
+                  dist=risk
+                  if np.isfinite(atr[j//15]) and atr[j//15]>0:dist=math.ceil(3*atr[j//15]/TICK)*TICK
+                  mfe=max(mfe,d*(o-ep));mae=max(mae,-d*(o-ep))
+                  if d*(o-best)>0:best=o
+                  if d*(best-ep)>=protect*risk and d*(best-lock)>=0 and d*(lock-stop)>0:stop=lock
+                  if d*(best-act)>=0:armed=True
+                  if armed and d*(best-d*dist-stop)>0:stop=best-d*dist
+                  if d*(o-stop)<=0:return j,o,2 if armed else 1,mfe,mae
+                  seq=(o,l,h,c) if c>o or (c==o and o-l<=h-o) else (o,h,l,c)
+                  for k in range(3):
+                      a,z=seq[k],seq[k+1]
+                      if d*(z-a)<0:
+                          if d*(z-stop)<=0:return j,stop,2 if armed else 1,mfe,max(mae,-d*(stop-ep))
+                          mae=max(mae,-d*(z-ep))
+                      elif d*(z-a)>0:
+                          mfe=max(mfe,d*(z-ep))
+                          if d*(z-best)>0:best=z
+                          if d*(best-ep)>=protect*risk and d*(best-lock)>=0 and d*(lock-stop)>0:stop=lock
+                          if d*(best-act)>=0:armed=True
+                          if armed and d*(best-d*dist-stop)>0:stop=best-d*dist
+              return len(O)-1,C[-1],4,mfe,mae
+          n.checks()
+          base=(4.,0,.75,0,False)
+          # Frozen entry signals, 3R activation and 3ATR Chandelier.
+          # Separate single-factor tests; modest combined grid of stop caps and protection.
+          cfgs={base}
+          for m,cap,p in itertools.product((1.,1.5,2.,2.5,3.,4.),(0,20,30,40,50),(.25,.5,.75)):
+              cfgs.add((m,cap,p,0,False))
+          for m,hold,weak in itertools.product((1.,1.5,2.,2.5,3.,4.),(0,60,120,240,360),(False,True)):
+              cfgs.add((m,0,.75,hold,weak))
+          cfgs=sorted(cfgs)
+          months24=list(n.MONTHS24)
+          months25=n.MONTHS25
+          out={cfg:{2024:[],2025:[]} for cfg in cfgs}
+          def runseg(bars,start,end,ev,year):
+              O,H,L,C=bars
+              atr,events=n.entries(bars,start,ev)
+              events=[e for e in events if n.dt(start+e[1]*60).astimezone(IST).weekday()<5]
+              assert all(n.dt(start+e[1]*60).astimezone(IST).weekday()<5 for e in events)
+              _,_,_,cl,_=n.aggregate(bars,15)
+              rsi=np.r_[np.nan,n.q.rsi(cl)]
+              for cfg in cfgs:
+                  m,cap,p,hold,weak=cfg
+                  free=0;ts=[]
+                  for first,i,d,trigger,level,depth,a in events:
+                      if first<free or i<free:continue
+                      ep=float(O[i]);risk=math.ceil(m*a/TICK)*TICK
+                      if cap:risk=min(risk,float(cap))
+                      j,xp,reason,mfe,mae=sim(O,H,L,C,atr,rsi,i,d,risk,p,hold,weak)
+                      free=j+1
+                      gross=d*(xp-ep);fee=(ep+xp)*FEE
+                      ts.append(dict(entry_utc=n.dt(start+i*60).isoformat(),exit_utc=n.dt(end if reason==4 else start+j*60).isoformat(),net=float(gross-fee),entry_price=ep,risk=float(risk),reason=int(reason),mfe=float(mfe),mae=float(mae)))
+                  if cfg==base:
+                      original=n.replay(bars,start,end,atr,events,"chandelier",4.)
+                      assert len(original)==len(ts) and np.allclose([x["net"] for x in original],[x["net"] for x in ts])
+                  out[cfg][year].extend(ts)
+          scored=0
+          for ms,prior in [(["2024-05"],"2024-04"),(["2024-10","2024-11","2024-12"],"2024-09")]:
+              bars,start,end,ev=n.segment(ms,prior)
+              runseg(bars,start,end,ev,2024)
+              scored+=(end-ev)//60
+          runseg(*n.segment(months25,"2024-12"),2025)
+          rows=[]
+          for cfg,ys in out.items():
+              m,cap,p,hold,weak=cfg
+              a=n.summary(ys[2024],months24);b=n.summary(ys[2025],months25)
+              ts=ys[2024]+ys[2025]
+              monthly={**a["monthly"],**b["monthly"]}
+              vals=[x["net"]*.05 for x in ts]
+              eq=np.r_[0.,np.cumsum(vals)]
+              row=dict(sl_atr=m,cap_points=cap,protect_R=p,hold_minutes=hold,weak_rsi50=weak,net24=a["net"]*.05,net25=b["net"]*.05,net=sum(vals),months24=a["months"],months25=b["months"],months=a["months"]+b["months"],zero_months=sum(x==0 for x in monthly.values()),worst_month=min(monthly.values())*.05,max_trade_loss=min([0.]+vals),dd=float(np.max(np.maximum.accumulate(eq)-eq)),trades=len(ts),win_rate=100*sum(x>0 for x in vals)/len(vals) if vals else 0,stress=(a["stress"]+b["stress"])*.05,monthly={k:v*.05 for k,v in monthly.items()})
+              rows.append(row)
+          baseline=next(r for r in rows if (r["sl_atr"],r["cap_points"],r["protect_R"],r["hold_minutes"],r["weak_rsi50"])==base)
+          print("POLICY",json.dumps(dict(entry_days="Monday-Friday",timezone="Asia/Kolkata",weekend_exits=True,weekend_indicators=True,month_attribution="UTC entry month")),flush=True)
+          print("BASELINE",json.dumps(baseline),flush=True)
+          eligible=[r for r in rows if r["net24"]>0 and r["net25"]>0 and r["stress"]>0 and r["dd"]<baseline["dd"] and r["max_trade_loss"]>baseline["max_trade_loss"]]
+          ranked=sorted(eligible,key=lambda r:(r["months"],r["worst_month"],r["net"]),reverse=True)
+          print("COUNTS",json.dumps(dict(configs=len(rows),eligible=len(eligible),scored_2024_minutes=scored)),flush=True)
+          for r in ranked[:10]:print("TOP",json.dumps(r),flush=True)
+          for r in sorted(rows,key=lambda r:(r["months"],r["worst_month"],r["net"]),reverse=True)[:10]:print("MONTHLY_TOP",json.dumps(r),flush=True)
+          for r in sorted(rows,key=lambda r:r["dd"])[:3]:print("LOWDD",json.dumps(r),flush=True)
+          for r in rows:
+              if r["cap_points"]==0 and r["protect_R"]==.75 and r["hold_minutes"]==0 and not r["weak_rsi50"]:print("SL_COMPARE",json.dumps(r),flush=True)
+          path=Path("scratch/eth_rsi_loss_reduction");path.mkdir(parents=True,exist_ok=True)
+          (path/"all.json").write_text(json.dumps(rows,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eth-rsi-loss-reduction-gapfree-weekdays
+          path: scratch/eth_rsi_loss_reduction
+          if-no-files-found: error
