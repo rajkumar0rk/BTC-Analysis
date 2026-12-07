@@ -1,0 +1,57 @@
+name: Research immediate EMA20 touch on native 1m
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/research-eth15m-fixed2r-ema-touch.yml, scripts/research_eth15m_fixed2r_ema_touch.py]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: eth15m-fixed2r-ema-touch
+  cancel-in-progress: false
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 451942bc1b067aa90bab099e420da3751b30a354
+          path: pinned-data
+          sparse-checkout: |
+            data/delta_india/ETHUSD/1m
+            data/delta_india/2024_recovery_candidates/ETHUSD
+            analysis/eth15m_fixed2r_1m
+            analysis/eth15m_fixed2r_native_1m_nov_dec
+            analysis/eth15m_fixed2r_resolution_compare
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy pandas tabulate
+      - name: Replay EMA touch research variants with unchanged exit rules
+        run: |
+          python -m py_compile scripts/research_eth15m_fixed2r_ema_touch.py
+          python -u scripts/research_eth15m_fixed2r_ema_touch.py --data pinned-data --out analysis/eth15m_fixed2r_ema_touch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eth15m-fixed2r-ema-touch-results
+          path: analysis/eth15m_fixed2r_ema_touch/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Save full comparison and research report
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f analysis/eth15m_fixed2r_ema_touch/{summary.csv,monthly.csv,trades.csv.gz,fresh_month_summary.csv,metadata.json,RESEARCH_REPORT.md}
+          if ! git diff --cached --quiet; then
+            git commit -m "research: save immediate EMA20 touch backtest"
+            for attempt in 1 2 3 4 5; do
+              git fetch origin main
+              git rebase origin/main
+              if git push origin HEAD:main; then exit 0; fi
+              sleep 2
+            done
+            exit 1
+          fi
