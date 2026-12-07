@@ -1,0 +1,12 @@
+{
+  "data_commit": "1bf819bdd2c9a3a4e8a2587ab4a2e3f00f358668",
+  "trade_count": 176,
+  "annual_trades": 150,
+  "fresh_nov_dec_trades": 26,
+  "native_1m_only": true,
+  "offer": true,
+  "path": "adverse_first",
+  "no_strategy_changes": true,
+  "features": "closed bars only; 100 contiguous minimum, up to 1000 bars; unavailable marked missing",
+  "limitations": "executed trades only; capital depletion censors later signals; association not causal; MFE bounds exclude/include uncertain last minute; no funding or actual marks/BBO"
+}
