@@ -1,0 +1,123 @@
+name: ETH RSI frozen A B C 2026 weekday validation
+on:
+  push:
+    branches: ['research/eth-rsi-abcd-rerun-20261207']
+    paths: ['.github/workflows/research-eth-rsi-exit-frozen-2026-weekdays.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6 numba==0.61.2
+      - name: Complete exit grid with baseline checks
+        run: |
+          PYTHONPATH=scripts python - <<'PY'
+          import json, math, itertools
+          from datetime import timezone,timedelta
+          from pathlib import Path
+          import numpy as np
+          from numba import njit
+          import research_eth_rsi14_native as n
+          FEE=n.FEE
+          TICK=n.TICK
+          Q=.05
+          IST=timezone(timedelta(hours=5,minutes=30))
+          @njit
+          def sim(O,H,L,C,atr,rsi,i,d,risk,protect,activation,trail,tp_r,weak):
+              ep=O[i];stop=ep-d*risk;act=ep+d*activation*risk;best=ep;armed=False
+              target=ep+d*tp_r*risk
+              lock=ep*(d+FEE)/(d-FEE)
+              lock=math.ceil(lock/TICK)*TICK if d==1 else math.floor(lock/TICK)*TICK
+              if tp_r>0:
+                  target=math.ceil(target/TICK)*TICK if d==1 else math.floor(target/TICK)*TICK
+              for j in range(i,len(O)):
+                  o,h,l,c=O[j],H[j],L[j],C[j]
+                  if d*(o-stop)<=0:return j,o,2 if armed else 1
+                  if tp_r>0 and d*(o-target)>=0:return j,o,5
+                  if j>i and weak>0 and j%15==0 and np.isfinite(rsi[j//15]) and d*(rsi[j//15]-50)<=weak-50:return j,o,6
+                  dist=risk
+                  if trail>0 and np.isfinite(atr[j//15]) and atr[j//15]>0:dist=math.ceil(trail*atr[j//15]/TICK)*TICK
+                  if d*(o-best)>0:best=o
+                  if protect>0 and d*(best-ep)>=protect*risk and d*(best-lock)>=0 and d*(lock-stop)>0:stop=lock
+                  if activation>0 and d*(best-act)>=0:armed=True
+                  if armed and d*(best-d*dist-stop)>0:stop=best-d*dist
+                  if d*(o-stop)<=0:return j,o,2 if armed else 1
+                  seq=(o,l,h,c) if c>o or (c==o and o-l<=h-o) else (o,h,l,c)
+                  for k in range(3):
+                      a,z=seq[k],seq[k+1]
+                      if d*(z-a)<0:
+                          if d*(z-stop)<=0:return j,stop,2 if armed else 1
+                      elif d*(z-a)>0:
+                          if tp_r>0 and d*(z-target)>=0:return j,target,5
+                          if d*(z-best)>0:best=z
+                          if protect>0 and d*(best-ep)>=protect*risk and d*(best-lock)>=0 and d*(lock-stop)>0:stop=lock
+                          if activation>0 and d*(best-act)>=0:armed=True
+                          if armed and d*(best-d*dist-stop)>0:stop=best-d*dist
+              return len(O)-1,C[-1],4
+          # Deterministic long/short bracket and gap-open sanity checks.
+          for d in (1,-1):
+              o=np.array([100.,100.]);h=np.array([103.,100.]);l=np.array([97.,100.]);c=np.array([101. if d==1 else 99.,100.])
+              a=np.array([1.,1.]);r=np.array([50.,50.])
+              assert sim(o,h,l,c,a,r,0,d,10.,0.,0.,0.,.2,0)==(0,102. if d==1 else 98.,5)
+              assert sim(o,h,l,c,a,r,0,d,2.,0.,0.,0.,.2,0)==(0,98. if d==1 else 102.,1)
+          n.checks()
+          named={"A":(2.,.75,1.,1.,1.5,0),"B":(2.,.75,0.,0.,1.,0),"C":(4.,1.,4.,4.,0.,0),"Original":(4.,.75,3.,3.,0.,0),"Prior":(4.,.25,3.,3.,0.,0)}
+          cfgs=list(named.values())
+          names={v:k for k,v in named.items()}
+          months=[f"2026-{m:02d}" for m in range(1,11)]
+          mi={m:i for i,m in enumerate(months)}
+          segs=[]
+          for ms,p in [(months,"2025-12")]:
+              bars,start,end,ev=n.segment(ms,p)
+              atr,events=n.entries(bars,start,ev)
+              events=[e for e in events if n.dt(start+e[1]*60).astimezone(IST).weekday()<5]
+              assert all(n.dt(start+e[1]*60).astimezone(IST).weekday()<5 for e in events)
+              _,_,_,cl,_=n.aggregate(bars,15)
+              rsi=np.r_[np.nan,n.q.rsi(cl)]
+              # All candle arrays remain intact, including weekends.
+              segs.append((bars,atr,rsi,events,[mi[n.dt(start+e[1]*60).strftime("%Y-%m")] for e in events]))
+          rows=[]
+          for idx,cfg in enumerate(cfgs):
+              m,p,a,t,z,w=cfg
+              vals=[];monthly=np.zeros(len(months));stressmonthly=np.zeros(len(months));reasons=np.zeros(7,dtype=np.int64)
+              for bars,atr,rsi,events,mis in segs:
+                  O,H,L,C=bars;free=0
+                  for (first,i,d,trigger,level,depth,at),month in zip(events,mis):
+                      if first<free or i<free:continue
+                      ep=float(O[i]);risk=math.ceil(m*at/TICK)*TICK
+                      j,xp,reason=sim(O,H,L,C,atr,rsi,i,d,risk,p,a,t,z,w)
+                      free=j+1
+                      v=(d*(xp-ep)-(ep+xp)*FEE)*Q
+                      vals.append(v);monthly[month]+=v
+                      stressmonthly[month]+=v-ep*Q*n.STRESS
+                      reasons[reason]+=1
+              v=np.asarray(vals,dtype=float)
+              eq=np.r_[0.,np.cumsum(v)]
+              loss=float(-v[v<0].sum())
+              row=dict(sl_atr=m,protect_R=p,activation_R=a,trail_atr=t,tp_R=z,rsi_exit_long=w,rsi_exit_short=100-w if w else 0,net24=float(monthly[:4].sum()),net25=float(monthly[4:].sum()),net=float(v.sum()),months24=int((monthly[:4]>0).sum()),months25=int((monthly[4:]>0).sum()),months=int((monthly>0).sum()),months_gt_1usd=int((monthly>=1).sum()),stress_months=int((stressmonthly>0).sum()),stress=float(stressmonthly.sum()),worst_month=float(monthly.min()),dd=float(np.max(np.maximum.accumulate(eq)-eq)),max_trade_loss=float(min([0.]+vals)),trades=len(vals),win_rate=float(100*(v>0).sum()/len(v)) if len(v) else 0,pf=float(v[v>0].sum()/loss) if loss else None,monthly=dict(zip(months,monthly.tolist())),exit_counts=dict(stop=int(reasons[1]),trailing=int(reasons[2]),end=int(reasons[4]),tp=int(reasons[5]),rsi=int(reasons[6])))
+              row["version"]=names[cfg]
+              row["months_total"]=len(months)
+              row["win_months"]=row["months"]
+              row["loss_months"]=int((monthly<0).sum())
+              row["flat_months"]=int((monthly==0).sum())
+              for k in ("net24","net25","months24","months25"):row.pop(k,None)
+              rows.append(row)
+              print("RESULT",json.dumps(row,allow_nan=False),flush=True)
+          print("COUNTS",json.dumps(dict(configs=len(rows),months=months)),flush=True)
+          path=Path("scratch/eth_rsi_frozen_2026_weekdays");path.mkdir(parents=True,exist_ok=True)
+          (path/"all.json").write_text(json.dumps(rows,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eth-rsi-frozen-2026-weekdays
+          path: scratch/eth_rsi_frozen_2026_weekdays
+          if-no-files-found: error
