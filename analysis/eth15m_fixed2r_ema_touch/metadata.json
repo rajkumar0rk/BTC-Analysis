@@ -1,0 +1,17 @@
+{
+  "data_commit": "451942bc1b067aa90bab099e420da3751b30a354",
+  "native_1m_only": true,
+  "original_bot_unchanged": true,
+  "entry": "EMA20 executable tick touch from correct side; gap through at observed open if contiguous prior close on correct side; no reclaim; reentry on fresh touch when flat",
+  "indicator_availability": "15m closed candle plus 60s; prior and current ST agree; ATR ratio >=1; volume ratio >=1.5; HTF features same as earlier A-E",
+  "entry_deviation": "0.2% from EMA trigger",
+  "stop_atr": 3,
+  "tp_R": 2,
+  "capital": 100,
+  "margin_budget": 10,
+  "leverage_ceiling": 100,
+  "fee_gst": 0.00059,
+  "funding": "excluded",
+  "slippage": 0,
+  "limitations": "OHLC touch fill proxy; no queue, depth, actual marks or fill guarantee; two intraminute paths; capital depletion; partial 2024 coverage; monthly reset not compounded"
+}
