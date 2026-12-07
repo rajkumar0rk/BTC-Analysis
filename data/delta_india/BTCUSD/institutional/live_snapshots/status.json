@@ -1,6 +1,6 @@
 {
-  "last_snapshot_utc": "2026-12-06T23:15:30.148815Z",
-  "archived_path": "data/delta_india/BTCUSD/institutional/live_snapshots/2026-12-06.jsonl.gz",
+  "last_snapshot_utc": "2026-12-07T07:52:25.459741Z",
+  "archived_path": "data/delta_india/BTCUSD/institutional/live_snapshots/2026-12-07.jsonl.gz",
   "available": [
     "level2_book",
     "recent_trades",
