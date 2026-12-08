@@ -1,0 +1,44 @@
+name: XAUTUSD Delta public API check
+on:
+  push:
+    branches: ['research/xaut-delta-api-check']
+    paths: ['.github/workflows/xaut-delta-api-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe genuine Delta India XAUTUSD candles
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import urllib.request, urllib.parse, urllib.error, json, math
+          from datetime import datetime, timezone
+          base = "https://api.india.delta.exchange/v2/history/candles"
+          ok = 0
+          for date in ["2026-04-17", "2026-07-01", "2026-12-07"]:
+              start = int(datetime.fromisoformat(date).replace(tzinfo=timezone.utc).timestamp())
+              for res, step in [("1m", 60), ("15m", 900)]:
+                  url = base + "?" + urllib.parse.urlencode(dict(symbol="XAUTUSD", resolution=res, start=start, end=start+86400-step))
+                  try:
+                      req=urllib.request.Request(url, headers={"Accept":"application/json","User-Agent":"BTC-Analysis-research/1.0"})
+                      with urllib.request.urlopen(req, timeout=20) as response:
+                          status=response.status
+                          data=json.load(response)
+                      assert data.get("success") is True and isinstance(data.get("result"),list), str(data)[:200]
+                      rows={}
+                      for b in data["result"]:
+                          t=int(b["time"])
+                          o,h,l,c,v=map(float,(b["open"],b["high"],b["low"],b["close"],b["volume"]))
+                          assert all(map(math.isfinite,(o,h,l,c,v))) and l>0 and l<=min(o,c)<=max(o,c)<=h and v>=0
+                          if start<=t<start+86400 and t%step==0: rows[t]=b
+                      print(json.dumps(dict(date=date,resolution=res,http=status,count=len(rows),expected=86400//step,first=min(rows) if rows else None,last=max(rows) if rows else None,sample=rows[min(rows)] if rows else None)),flush=True)
+                      if rows: ok+=1
+                  except Exception as e:
+                      print(json.dumps(dict(date=date,resolution=res,error=str(e))),flush=True)
+          if not ok: raise SystemExit("No verified XAUTUSD candles retrieved")
+          print("VERIFIED_XAUTUSD_WINDOWS",ok)
+          PY
