@@ -1,0 +1,152 @@
+name: XAUT EMA matched comparison
+on:
+  push:
+    branches: ['research/xaut-delta-api-check']
+    paths: ['.github/workflows/xaut-ema-matched.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: delta-xaut-research
+          run-id: 48060483072
+          github-token: ${{ github.token }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'numpy<2.3' 'pandas<3' numba
+      - name: Matched comparison
+        run: |
+          python - <<'PY'
+          import concurrent.futures as cf, urllib.request, urllib.parse, json, time, math
+          from datetime import datetime, timezone
+          import numpy as np, pandas as pd
+          from numba import njit
+          df=pd.read_csv("xautusd_1m.csv.gz",index_col=0,parse_dates=True)
+          df.index=pd.to_datetime(df.index,utc=True)
+          ts=df.index.as_unit("s").asi8
+          o,h,l,c,v=(df[k].to_numpy() for k in df.columns)
+          months=(df.index.month.to_numpy()-4).astype(np.int64)
+          split=np.searchsorted(ts,int(pd.Timestamp("2026-10-01",tz="UTC").timestamp()))
+          names=["EMA20+ST reclaim","RSI+BB reversal","MACD+EMA50+ADX","VWAP+RSI","Donchian20","RSI+EMA50","EMA9/20 cross","BB/Keltner squeeze","Liquidity sweep+RSI","Supertrend flip"]
+          def ema(x,n):return x.ewm(span=n,adjust=False).mean()
+          def wild(x,n):return x.ewm(alpha=1/n,adjust=False,min_periods=n).mean()
+          @njit
+          def supertrend(h,l,c,atr):
+              out=np.ones(len(c),np.int8); ub=0.;lb=0.;d=1
+              for i in range(len(c)):
+                  if np.isnan(atr[i]):continue
+                  u=(h[i]+l[i])/2+3*atr[i]; b=(h[i]+l[i])/2-3*atr[i]
+                  if i==0 or np.isnan(atr[i-1]):ub=u;lb=b
+                  else:
+                      if u<ub or c[i-1]>ub:ub=u
+                      if b>lb or c[i-1]<lb:lb=b
+                  if d==1 and c[i]<lb:d=-1
+                  elif d==-1 and c[i]>ub:d=1
+                  out[i]=d
+              return out
+          def indicators(tf):
+              r=df.resample(f"{tf}min",label="left",closed="left")
+              q=r.agg(dict(open="first",high="max",low="min",close="last",volume="sum"))
+              q=q[r.close.count()==tf].copy()
+              C,H,L,V=q.close,q.high,q.low,q.volume
+              E9,E20,E50=ema(C,9),ema(C,20),ema(C,50)
+              atr=wild(pd.concat([H-L,(H-C.shift()).abs(),(L-C.shift()).abs()],axis=1).max(axis=1),14)
+              delta=C.diff();up=wild(delta.clip(lower=0),14);dn=wild(-delta.clip(upper=0),14)
+              rs=100-100/(1+up/dn)
+              mac=ema(C,12)-ema(C,26);ms=ema(mac,9)
+              dm1=H.diff();dm2=-L.diff();pd1=wild(dm1.where((dm1>dm2)&(dm1>0),0),14);md1=wild(dm2.where((dm2>dm1)&(dm2>0),0),14)
+              adx=wild(100*(pd1-md1).abs()/(pd1+md1).replace(0,np.nan),14)
+              mid=C.rolling(20).mean();sd=C.rolling(20).std(ddof=0);hi=H.rolling(20).max().shift();lo=L.rolling(20).min().shift()
+              st=pd.Series(supertrend(H.to_numpy(),L.to_numpy(),C.to_numpy(),atr.to_numpy()),index=q.index)
+              day=q.index.floor("D");vw=((H+L+C)/3*V).groupby(day).cumsum()/V.groupby(day).cumsum().replace(0,np.nan)
+              def cross(a,b):return (a>b)&(a.shift()<=b.shift())
+              def crossd(a,b):return (a<b)&(a.shift()>=b.shift())
+              def sig(a,b):return np.where(a,1,np.where(b,-1,0)).astype(np.int8)
+              S=[
+                sig((st==1)&(L<=E20)&cross(C,E20),(st==-1)&(H>=E20)&crossd(C,E20)),
+                sig(cross(C,mid-2*sd)&(rs<45),crossd(C,mid+2*sd)&(rs>55)),
+                sig(cross(mac,ms)&(C>E50)&(adx>20),crossd(mac,ms)&(C<E50)&(adx>20)),
+                sig(cross(C,vw)&(rs>50),crossd(C,vw)&(rs<50)),
+                sig(C>hi,C<lo),
+                sig((rs>=30)&(rs.shift()<30)&(C>E50),(rs<=70)&(rs.shift()>70)&(C<E50)),
+                sig(cross(E9,E20),crossd(E9,E20)),
+                sig((2*sd.shift()<1.5*atr.shift())&(C>mid+2*sd),(2*sd.shift()<1.5*atr.shift())&(C<mid-2*sd)),
+                sig((L<lo)&(C>lo)&(rs<50),(H>hi)&(C<hi)&(rs>50)),
+                sig((st==1)&(st.shift()==-1),(st==-1)&(st.shift()==1))]
+              # signal only at next minute after the complete signal bar closes.
+              closes=q.index.as_unit("s").asi8+tf*60
+              at=np.searchsorted(ts,closes)
+              valid=(at<len(ts))&(ts[np.minimum(at,len(ts)-1)]==closes)&(np.arange(len(q))>=55)
+              a_idx=np.searchsorted(closes,ts,side="right")-1
+              a=np.where(a_idx>=0,atr.to_numpy()[np.maximum(a_idx,0)],np.nan)
+              trend=np.where(a_idx>=0,np.where(C.to_numpy()[np.maximum(a_idx,0)]>E50.to_numpy()[np.maximum(a_idx,0)],1,-1),0).astype(np.int8)
+              arr=np.zeros((len(S),len(ts)),np.int8)
+              for j,s in enumerate(S):arr[j,at[valid]]=s[valid]
+              return arr,a,trend
+          frames=[30,60]
+          data=[indicators(tf) for tf in frames]
+          ht=np.zeros(len(ts),np.int8)
+          @njit
+          def run(sig,idx,atr,flip,ts,o,h,l,c,months,stop,rr,mode,hold,lo,hi,fee,slip,fstress):
+              eq=0.;peak=0.;dd=0.;n=0;w=0;gp=0.;gl=0.;m=np.zeros(9)
+              ptr=np.searchsorted(idx,lo);cursor=lo; gap_exits=0; counts=np.zeros(5,np.int64)
+              while ptr<len(idx):
+                  i=idx[ptr];ptr+=1
+                  if i<cursor:continue
+                  if i>=hi:break
+                  d=sig[i]
+                  if not np.isfinite(atr[i]) or atr[i]<=0:continue
+                  entry=o[i]*(1+d*slip)
+                  risk=-stop*entry if stop<0 else atr[i]*stop
+                  if risk<=0:continue
+                  qty=np.floor(1000/entry*1000)/1000
+                  if qty<=0:continue
+                  sl=entry-d*risk;tp=entry+d*risk*rr;best=entry;carry=0.;ex=c[hi-1];k=hi-1; reason=4
+                  for j in range(i,hi):
+                      k=j
+                      if j>i and ts[j]-ts[j-1]!=60:
+                          ex=o[j];gap_exits+=1;reason=3;break
+                      if j>i and (j-i>=hold or (mode==3 and flip[j]==-d) or (mode==4 and sig[j]==-d)):
+                          ex=o[j];reason=2;break
+                      if j>i and ts[j]%28800==0:carry-=qty*o[j]*fstress
+                      if d==1:
+                          if l[j]<=sl:ex=min(o[j],sl);reason=0;break
+                          if mode==0 and h[j]>=tp:ex=tp;reason=1;break
+                          adverse=qty*(l[j]-entry)-qty*(l[j]+entry)*fee+carry
+                          best=max(best,h[j])
+                          if mode==1 and best-entry>=risk:sl=max(sl,best-1.5*atr[j])
+                          if mode==2 and best-entry>=1.5*risk:sl=max(sl,entry*(1+2*fee+2*slip),best-risk)
+                      else:
+                          if h[j]>=sl:ex=max(o[j],sl);reason=0;break
+                          if mode==0 and l[j]<=tp:ex=tp;reason=1;break
+                          adverse=qty*(entry-h[j])-qty*(h[j]+entry)*fee+carry
+                          best=min(best,l[j])
+                          if mode==1 and entry-best>=risk:sl=min(sl,best+1.5*atr[j])
+                          if mode==2 and entry-best>=1.5*risk:sl=min(sl,entry*(1-2*fee-2*slip),best+risk)
+                      dd=max(dd,peak-eq-adverse)
+                      ex=c[j]
+                  counts[reason]+=1
+                  ex*=1-d*slip
+                  p=qty*d*(ex-entry)-fee*qty*(ex+entry)+carry
+                  eq+=p;peak=max(peak,eq);dd=max(dd,peak-eq);n+=1
+                  if p>0:w+=1;gp+=p
+                  else:gl-=p
+                  m[months[k]]+=p;cursor=k+1
+              return eq,dd,n,w,gp,gl,m,gap_exits,counts
+          def metrics(x):
+              eq,dd,n,w,gp,gl,m,g,counts=x
+              return dict(net=round(eq,2),dd=round(dd,2),trades=int(n),win=round(100*w/max(n,1),2),pf=round(gp/gl,3) if gl else None,monthly=[round(z,2) for z in m],positive=int((m>0).sum()),gap_exits=int(g),exits=counts.tolist())
+          fee=.000118;slip=.0001
+          for f,(sigs,atr,trend) in enumerate(data):
+              sig=sigs[6];idx=np.flatnonzero(sig)
+              for stop,rr,hold in [(3.,4.,10**9),(1.5,6.,1440),(3.,4.,1440),(1.5,6.,10**9)]:
+                  tr=metrics(run(sig,idx,atr,sigs[9],ts,o,h,l,c,months,stop,rr,0,hold,0,split,fee,slip,0.))
+                  te=metrics(run(sig,idx,atr,sigs[9],ts,o,h,l,c,months,stop,rr,0,hold,split,len(ts),fee,slip,0.))
+                  print("EMA_MATCH",json.dumps(dict(tf=frames[f],stop=stop,rr=rr,hold=hold,training=tr,unseen=te)),flush=True)
+          PY
