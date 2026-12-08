@@ -1,0 +1,73 @@
+{
+  "asset": "ETH",
+  "windows": [
+    {
+      "months": [
+        "2024-05"
+      ],
+      "start": 1713916800,
+      "end": 1717200000,
+      "eval_start": 1714521600,
+      "warmup_minutes": 10080
+    },
+    {
+      "months": [
+        "2024-10",
+        "2024-11",
+        "2024-12"
+      ],
+      "start": 1727136000,
+      "end": 1735689600,
+      "eval_start": 1727740800,
+      "warmup_minutes": 10080
+    },
+    {
+      "months": [
+        "2025-01",
+        "2025-02",
+        "2025-03",
+        "2025-04",
+        "2025-05",
+        "2025-06",
+        "2025-07",
+        "2025-08",
+        "2025-09",
+        "2025-10",
+        "2025-11",
+        "2025-12"
+      ],
+      "start": 1735084800,
+      "end": 1767225600,
+      "eval_start": 1735689600,
+      "warmup_minutes": 10080
+    },
+    {
+      "months": [
+        "2026-01",
+        "2026-02",
+        "2026-03",
+        "2026-04",
+        "2026-05",
+        "2026-06",
+        "2026-07",
+        "2026-08",
+        "2026-09",
+        "2026-10",
+        "2026-11"
+      ],
+      "start": 1766620800,
+      "end": 1796083200,
+      "eval_start": 1767225600,
+      "warmup_minutes": 10080
+    }
+  ],
+  "calendar": "UTC",
+  "native_1m": true,
+  "quantity": 0.05,
+  "fee_gst_per_side": 0.00059,
+  "monthly_attribution": "entry month, same original methodology",
+  "boundary_policy": "Original evaluation-end close proxy at end of each contiguous gap-free block/year; no position carried across missing month",
+  "funding": "excluded",
+  "slippage": "excluded",
+  "capital_constraints": "not modeled; fixed quantity points conversion"
+}
