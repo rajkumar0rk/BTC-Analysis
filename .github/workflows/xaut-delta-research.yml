@@ -14,7 +14,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install 'numpy<2.3' pandas numba
+      - run: pip install 'numpy<2.3' 'pandas<3' numba
       - name: Fetch and backtest
         run: |
           python - <<'PY'
@@ -110,7 +110,7 @@ jobs:
                 sig((L<lo)&(C>lo)&(rs<50),(H>hi)&(C<hi)&(rs>50)),
                 sig((st==1)&(st.shift()==-1),(st==-1)&(st.shift()==1))]
               # signal only at next minute after the complete signal bar closes.
-              closes=q.index.astype("int64").to_numpy()//10**9+tf*60
+              closes=q.index.as_unit("s").asi8+tf*60
               at=np.searchsorted(ts,closes)
               valid=(at<len(ts))&(ts[np.minimum(at,len(ts)-1)]==closes)&(np.arange(len(q))>=55)
               a_idx=np.searchsorted(closes,ts,side="right")-1
