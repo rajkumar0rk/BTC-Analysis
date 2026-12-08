@@ -1,0 +1,214 @@
+name: XAUT Delta losing trade audit
+on:
+  push:
+    branches: ['research/xaut-delta-api-check']
+    paths: ['.github/workflows/xaut-loss-audit.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: delta-xaut-research
+          run-id: 48060483072
+          github-token: ${{ github.token }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'numpy<2.3' 'pandas<3' numba
+      - name: Matched comparison
+        run: |
+          python - <<'PY'
+          import concurrent.futures as cf, urllib.request, urllib.parse, json, time, math
+          from datetime import datetime, timezone
+          import numpy as np, pandas as pd
+          from numba import njit
+          import io, zipfile
+          from pathlib import Path
+          start=pd.Timestamp("2026-04-17 12:45:00",tz="UTC")
+          end=pd.Timestamp("2026-12-08",tz="UTC")
+          delta=pd.read_csv("xautusd_1m.csv.gz",index_col=0,parse_dates=True)
+          delta.index=pd.to_datetime(delta.index,utc=True)
+          delta=delta.loc[(delta.index>=start)&(delta.index<end)]
+          names=["EMA20+ST reclaim","RSI+BB reversal","MACD+EMA50+ADX","VWAP+RSI","Donchian20","RSI+EMA50","EMA9/20 cross","BB/Keltner squeeze","Liquidity sweep+RSI","Supertrend flip"]
+          def ema(x,n):return x.ewm(span=n,adjust=False).mean()
+          def wild(x,n):return x.ewm(alpha=1/n,adjust=False,min_periods=n).mean()
+          @njit
+          def supertrend(h,l,c,atr):
+              out=np.ones(len(c),np.int8); ub=0.;lb=0.;d=1
+              for i in range(len(c)):
+                  if np.isnan(atr[i]):continue
+                  u=(h[i]+l[i])/2+3*atr[i]; b=(h[i]+l[i])/2-3*atr[i]
+                  if i==0 or np.isnan(atr[i-1]):ub=u;lb=b
+                  else:
+                      if u<ub or c[i-1]>ub:ub=u
+                      if b>lb or c[i-1]<lb:lb=b
+                  if d==1 and c[i]<lb:d=-1
+                  elif d==-1 and c[i]>ub:d=1
+                  out[i]=d
+              return out
+          def indicators(tf):
+              r=df.resample(f"{tf}min",label="left",closed="left")
+              q=r.agg(dict(open="first",high="max",low="min",close="last",volume="sum"))
+              q=q[r.close.count()==tf].copy()
+              C,H,L,V=q.close,q.high,q.low,q.volume
+              E9,E20,E50=ema(C,9),ema(C,20),ema(C,50)
+              atr=wild(pd.concat([H-L,(H-C.shift()).abs(),(L-C.shift()).abs()],axis=1).max(axis=1),14)
+              delta=C.diff();up=wild(delta.clip(lower=0),14);dn=wild(-delta.clip(upper=0),14)
+              rs=100-100/(1+up/dn)
+              mac=ema(C,12)-ema(C,26);ms=ema(mac,9)
+              dm1=H.diff();dm2=-L.diff();pd1=wild(dm1.where((dm1>dm2)&(dm1>0),0),14);md1=wild(dm2.where((dm2>dm1)&(dm2>0),0),14)
+              adx=wild(100*(pd1-md1).abs()/(pd1+md1).replace(0,np.nan),14)
+              mid=C.rolling(20).mean();sd=C.rolling(20).std(ddof=0);hi=H.rolling(20).max().shift();lo=L.rolling(20).min().shift()
+              st=pd.Series(supertrend(H.to_numpy(),L.to_numpy(),C.to_numpy(),atr.to_numpy()),index=q.index)
+              day=q.index.floor("D");vw=((H+L+C)/3*V).groupby(day).cumsum()/V.groupby(day).cumsum().replace(0,np.nan)
+              def cross(a,b):return (a>b)&(a.shift()<=b.shift())
+              def crossd(a,b):return (a<b)&(a.shift()>=b.shift())
+              def sig(a,b):return np.where(a,1,np.where(b,-1,0)).astype(np.int8)
+              S=[
+                sig((st==1)&(L<=E20)&cross(C,E20),(st==-1)&(H>=E20)&crossd(C,E20)),
+                sig(cross(C,mid-2*sd)&(rs<45),crossd(C,mid+2*sd)&(rs>55)),
+                sig(cross(mac,ms)&(C>E50)&(adx>20),crossd(mac,ms)&(C<E50)&(adx>20)),
+                sig(cross(C,vw)&(rs>50),crossd(C,vw)&(rs<50)),
+                sig(C>hi,C<lo),
+                sig((rs>=30)&(rs.shift()<30)&(C>E50),(rs<=70)&(rs.shift()>70)&(C<E50)),
+                sig(cross(E9,E20),crossd(E9,E20)),
+                sig((2*sd.shift()<1.5*atr.shift())&(C>mid+2*sd),(2*sd.shift()<1.5*atr.shift())&(C<mid-2*sd)),
+                sig((L<lo)&(C>lo)&(rs<50),(H>hi)&(C<hi)&(rs>50)),
+                sig((st==1)&(st.shift()==-1),(st==-1)&(st.shift()==1))]
+              # signal only at next minute after the complete signal bar closes.
+              closes=q.index.as_unit("s").asi8+tf*60
+              at=np.searchsorted(ts,closes)
+              valid=(at<len(ts))&(ts[np.minimum(at,len(ts)-1)]==closes)&(np.arange(len(q))>=55)
+              a_idx=np.searchsorted(closes,ts,side="right")-1
+              a=np.where(a_idx>=0,atr.to_numpy()[np.maximum(a_idx,0)],np.nan)
+              trend=np.where(a_idx>=0,np.where(C.to_numpy()[np.maximum(a_idx,0)]>E50.to_numpy()[np.maximum(a_idx,0)],1,-1),0).astype(np.int8)
+              arr=np.zeros((len(S),len(ts)),np.int8)
+              for j,s in enumerate(S):arr[j,at[valid]]=s[valid]
+              return arr,a,trend,np.where(a_idx>=0,adx.to_numpy()[np.maximum(a_idx,0)],np.nan),np.where(a_idx>=0,(adx>adx.shift()).to_numpy()[np.maximum(a_idx,0)],False)
+          @njit
+          def run(sig,idx,atr,flip,ts,o,h,l,c,months,stop,rr,mode,hold,lo,hi,fee,slip,fstress):
+              eq=0.;peak=0.;dd=0.;n=0;w=0;gp=0.;gl=0.;m=np.zeros(9)
+              ptr=np.searchsorted(idx,lo);cursor=lo; gap_exits=0; counts=np.zeros(5,np.int64)
+              while ptr<len(idx):
+                  i=idx[ptr];ptr+=1
+                  if i<cursor:continue
+                  if i>=hi:break
+                  d=sig[i]
+                  if not np.isfinite(atr[i]) or atr[i]<=0:continue
+                  entry=o[i]*(1+d*slip)
+                  risk=-stop*entry if stop<0 else atr[i]*stop
+                  if risk<=0:continue
+                  qty=np.floor(1000/entry*1000)/1000
+                  if qty<=0:continue
+                  sl=entry-d*risk;tp=entry+d*risk*rr;best=entry;carry=0.;ex=c[hi-1];k=hi-1; reason=4
+                  for j in range(i,hi):
+                      k=j
+                      if j>i and ts[j]-ts[j-1]!=60:
+                          ex=o[j];gap_exits+=1;reason=3;break
+                      if j>i and (j-i>=hold or (mode==3 and flip[j]==-d) or (mode==4 and sig[j]==-d)):
+                          ex=o[j];reason=2;break
+                      if j>i and ts[j]%28800==0:carry-=qty*o[j]*fstress
+                      if d==1:
+                          if l[j]<=sl:ex=min(o[j],sl);reason=0;break
+                          if mode==0 and h[j]>=tp:ex=tp;reason=1;break
+                          adverse=qty*(l[j]-entry)-qty*(l[j]+entry)*fee+carry
+                          best=max(best,h[j])
+                          if mode==1 and best-entry>=risk:sl=max(sl,best-1.5*atr[j])
+                          if mode==2 and best-entry>=1.5*risk:sl=max(sl,entry*(1+2*fee+2*slip),best-risk)
+                      else:
+                          if h[j]>=sl:ex=max(o[j],sl);reason=0;break
+                          if mode==0 and l[j]<=tp:ex=tp;reason=1;break
+                          adverse=qty*(entry-h[j])-qty*(h[j]+entry)*fee+carry
+                          best=min(best,l[j])
+                          if mode==1 and entry-best>=risk:sl=min(sl,best+1.5*atr[j])
+                          if mode==2 and entry-best>=1.5*risk:sl=min(sl,entry*(1-2*fee-2*slip),best+risk)
+                      dd=max(dd,peak-eq-adverse)
+                      ex=c[j]
+                  counts[reason]+=1
+                  ex*=1-d*slip
+                  p=qty*d*(ex-entry)-fee*qty*(ex+entry)+carry
+                  eq+=p;peak=max(peak,eq);dd=max(dd,peak-eq);n+=1
+                  if p>0:w+=1;gp+=p
+                  else:gl-=p
+                  m[months[k]]+=p;cursor=k+1
+              return eq,dd,n,w,gp,gl,m,gap_exits,counts
+          def metrics(x):
+              eq,dd,n,w,gp,gl,m,g,counts=x
+              return dict(net=round(eq,2),dd=round(dd,2),trades=int(n),win=round(100*w/max(n,1),2),pf=round(gp/gl,3) if gl else None,monthly=[round(z,2) for z in m],positive=int((m>0).sum()),gap_exits=int(g),exits=counts.tolist())
+          df=delta;fee=.000118
+          ts=df.index.as_unit("s").asi8
+          o,h,l,c,v=(df[k].to_numpy() for k in df.columns)
+          months=(df.index.month.to_numpy()-4).astype(np.int64)
+          split=np.searchsorted(ts,int(pd.Timestamp("2026-10-01",tz="UTC").timestamp()))
+          sigs,atr,trend,adx,rising=indicators(30)
+          slip=.0001
+          # Entry features from completed 30m bars; retain original indicators and execution.
+          q=df.resample("30min").agg(dict(open="first",high="max",low="min",close="last",volume="sum"))
+          q=q[df.close.resample("30min").count()==30]
+          C,H,L=q.close,q.high,q.low
+          tr=pd.concat([H-L,(H-C.shift()).abs(),(L-C.shift()).abs()],axis=1).max(axis=1)
+          chop=100*np.log10(tr.rolling(14).sum()/(H.rolling(14).max()-L.rolling(14).min()).replace(0,np.nan))/np.log10(14)
+          er=(C-C.shift(10)).abs()/C.diff().abs().rolling(10).sum().replace(0,np.nan)
+          a14=wild(tr,14)
+          e9,e20=ema(C,9),ema(C,20)
+          slope=(e20-e20.shift(3))/a14
+          stretch=(C-e20)/a14
+          closes=q.index.as_unit("s").asi8+1800
+          ix=np.searchsorted(closes,ts,side="right")-1
+          def align(a):return np.where(ix>=0,a.to_numpy()[np.maximum(ix,0)],np.nan)
+          chop,er,slope,stretch=map(align,[chop,er,slope,stretch])
+          q4=df.close.resample("4h").last().dropna()
+          e4=ema(q4,50)
+          j4=np.searchsorted(q4.index.as_unit("s").asi8+14400,ts,side="right")-1
+          ht=np.where(j4>=0,np.sign((q4-e4).to_numpy()[np.maximum(j4,0)]),0)
+          raw=sigs[6]
+          def trace(threshold):
+              sig=np.where(adx>=threshold,raw,0) if threshold else raw
+              idx=np.flatnonzero(sig);cursor=0;out=[]
+              for i in idx:
+                  if i<cursor or not np.isfinite(atr[i]) or atr[i]<=0:continue
+                  d=int(sig[i]);entry=o[i]*(1+d*slip);risk=3*atr[i];qty=np.floor(1000/entry*1000)/1000
+                  sl=entry-d*risk;tp=entry+d*risk*4
+                  mfe=0.;mae=0.;opp=False;reason="end"
+                  for k in range(i,len(ts)):
+                      if k>i and ts[k]-ts[k-1]!=60:
+                          ex=o[k];reason="gap";break
+                      if k>i and raw[k]==-d:opp=True
+                      if (d==1 and l[k]<=sl) or (d==-1 and h[k]>=sl):
+                          ex=min(o[k],sl) if d==1 else max(o[k],sl);reason="SL";mae=max(mae,abs(ex-entry));break
+                      if (d==1 and h[k]>=tp) or (d==-1 and l[k]<=tp):
+                          ex=tp;reason="TP";mfe=max(mfe,4*risk);break
+                      mfe=max(mfe,h[k]-entry if d==1 else entry-l[k])
+                      mae=max(mae,entry-l[k] if d==1 else h[k]-entry)
+                      ex=c[k]
+                  ex*=1-d*slip
+                  p=qty*d*(ex-entry)-fee*qty*(ex+entry)
+                  post_end=np.searchsorted(ts,ts[k]+86400,side="right")
+                  post=h[k+1:post_end] if d==1 else l[k+1:post_end]
+                  post_tp=bool(len(post) and (post.max()>=tp if d==1 else post.min()<=tp))
+                  out.append(dict(entry=str(df.index[i]),exit=str(df.index[k]),month=int(df.index[k].month),side="long" if d==1 else "short",entry_px=float(entry),exit_px=float(ex),risk=float(risk),qty=float(qty),pnl=float(p),reason=reason,hold_min=int((ts[k]-ts[i])//60),mfe_r=float(mfe/risk),mae_r=float(mae/risk),mfe_usd=float(mfe*qty),fee_slip_reached=bool(mfe>=entry*(2*fee+2*slip)),opposite=opp,post_tp_24h=post_tp,adx=float(adx[i]),chop=float(chop[i]),er=float(er[i]),slope=float(slope[i]*d),stretch=float(stretch[i]*d),htf_aligned=bool(ht[i]==d)))
+                  cursor=k+1
+              return pd.DataFrame(out)
+          def summary(t):
+              loss=t[t.pnl<=0];win=t[t.pnl>0]
+              groups={}
+              for key,g in [("loss",loss),("win",win)]:
+                  groups[key]=dict(n=len(g),net=round(g.pnl.sum(),2),median_hold=round(g.hold_min.median(),1),avg_mfe_r=round(g.mfe_r.mean(),3),median_mfe_r=round(g.mfe_r.median(),3),mean_adx=round(g.adx.mean(),2),mean_chop=round(g.chop.mean(),2),mean_er=round(g.er.mean(),3),mean_slope=round(g.slope.mean(),3),mean_stretch=round(g.stretch.mean(),3),htf_aligned=int(g.htf_aligned.sum()),opposite=int(g.opposite.sum()),exit_counts=g.reason.value_counts().to_dict(),long_n=int((g.side=="long").sum()),short_n=int((g.side=="short").sum()))
+              return dict(trades=len(t),net=round(t.pnl.sum(),2),groups=groups,loss_mfe={str(x):int((loss.mfe_r>=x).sum()) for x in [.25,.5,1,1.5,2,3,4]},loss_fee_reached=int(loss.fee_slip_reached.sum()),loss_post_tp_24h=int(loss.post_tp_24h.sum()),loss_lt_1h=int((loss.hold_min<60).sum()),loss_lt_4h=int((loss.hold_min<240).sum()),monthly=[dict(month=int(m),wins=int((g.pnl>0).sum()),losses=int((g.pnl<=0).sum()),gross_win=round(g[g.pnl>0].pnl.sum(),2),gross_loss=round(g[g.pnl<=0].pnl.sum(),2),net=round(g.pnl.sum(),2)) for m,g in t.groupby("month")],worst=loss.nsmallest(8,"pnl")[["entry","exit","side","pnl","reason","hold_min","mfe_r","adx","chop","er","opposite","htf_aligned"]].round(3).to_dict("records"))
+          for threshold in [0,18]:
+              t=trace(threshold)
+              t.to_csv(f"trades_adx_{threshold}.csv",index=False)
+              print("LOSS_AUDIT",json.dumps(dict(adx=threshold,**summary(t))),flush=True)
+              for m in [4,7,10]:
+                  g=t[t.month==m]
+                  print("MONTH_DETAIL",json.dumps(dict(adx=threshold,month=m,trades=g[["entry","exit","side","pnl","reason","hold_min","mfe_r","adx","chop","er","opposite"]].round(3).to_dict("records"))),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xaut-loss-audit
+          path: trades_adx_*.csv
