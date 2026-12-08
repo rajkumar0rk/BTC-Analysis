@@ -9,8 +9,8 @@ import pandas as pd
 
 def read(p,sha,count):
     assert hashlib.sha256(p.read_bytes()).hexdigest()==sha,p
-    d=pd.read_csv(p)[["time","open","high","low","close","volume"]].apply(pd.to_numeric,errors="raise")
-    assert len(d)==count and np.isfinite(d.to_numpy()).all()
+    d=pd.read_csv(p)[["time","open","high","low","close","volume"]].apply(pd.to_numeric,errors="raise").astype("float64")
+    assert len(d)==count and np.isfinite(d.to_numpy(dtype=np.float64)).all()
     assert (d.time%60==0).all() and (d.time.diff().dropna()>0).all()
     assert ((d.low>0)&(d.low<=d[["open","close"]].min(axis=1))&(d.high>=d[["open","close"]].max(axis=1))&(d.volume>=0)).all()
     d["time"]=d.time.astype("int64")
