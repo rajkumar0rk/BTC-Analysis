@@ -1,0 +1,108 @@
+name: XAUT both exchanges matched 1m
+on:
+  push:
+    branches: ['research/xaut-delta-api-check']
+    paths: ['.github/workflows/xaut-both-1m.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: delta-xaut-research
+          run-id: 48060483072
+          github-token: ${{ github.token }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'numpy<2.3' 'pandas<3' numba
+      - name: Matched comparison
+        run: |
+          python - <<'PY'
+          import concurrent.futures as cf, urllib.request, urllib.parse, json, time, math
+          from datetime import datetime, timezone
+          import numpy as np, pandas as pd
+          from numba import njit
+          import io, zipfile
+          from pathlib import Path
+          start=pd.Timestamp("2026-04-17 12:45:00",tz="UTC")
+          end=pd.Timestamp("2026-12-08",tz="UTC")
+          def dl(month):
+              key=month.strftime("%Y-%m")
+              url=f"https://data.binance.vision/data/futures/um/monthly/klines/XAUTUSDT/1m/XAUTUSDT-1m-{key}.zip"
+              if key=="2026-12":
+                  urls=[f"https://data.binance.vision/data/futures/um/daily/klines/XAUTUSDT/1m/XAUTUSDT-1m-2026-12-{d:02d}.zip" for d in range(1,8)]
+              else: urls=[url]
+              @njit
+          def run(sig,idx,atr,flip,ts,o,h,l,c,months,stop,rr,mode,hold,lo,hi,fee,slip,fstress):
+              eq=0.;peak=0.;dd=0.;n=0;w=0;gp=0.;gl=0.;m=np.zeros(9)
+              ptr=np.searchsorted(idx,lo);cursor=lo; gap_exits=0; counts=np.zeros(5,np.int64)
+              while ptr<len(idx):
+                  i=idx[ptr];ptr+=1
+                  if i<cursor:continue
+                  if i>=hi:break
+                  d=sig[i]
+                  if not np.isfinite(atr[i]) or atr[i]<=0:continue
+                  entry=o[i]*(1+d*slip)
+                  risk=-stop*entry if stop<0 else atr[i]*stop
+                  if risk<=0:continue
+                  qty=np.floor(1000/entry*1000)/1000
+                  if qty<=0:continue
+                  sl=entry-d*risk;tp=entry+d*risk*rr;best=entry;carry=0.;ex=c[hi-1];k=hi-1; reason=4
+                  for j in range(i,hi):
+                      k=j
+                      if j>i and ts[j]-ts[j-1]!=60:
+                          ex=o[j];gap_exits+=1;reason=3;break
+                      if j>i and (j-i>=hold or (mode==3 and flip[j]==-d) or (mode==4 and sig[j]==-d)):
+                          ex=o[j];reason=2;break
+                      if j>i and ts[j]%28800==0:carry-=qty*o[j]*fstress
+                      if d==1:
+                          if l[j]<=sl:ex=min(o[j],sl);reason=0;break
+                          if mode==0 and h[j]>=tp:ex=tp;reason=1;break
+                          adverse=qty*(l[j]-entry)-qty*(l[j]+entry)*fee+carry
+                          best=max(best,h[j])
+                          if mode==1 and best-entry>=risk:sl=max(sl,best-1.5*atr[j])
+                          if mode==2 and best-entry>=1.5*risk:sl=max(sl,entry*(1+2*fee+2*slip),best-risk)
+                      else:
+                          if h[j]>=sl:ex=max(o[j],sl);reason=0;break
+                          if mode==0 and l[j]<=tp:ex=tp;reason=1;break
+                          adverse=qty*(entry-h[j])-qty*(h[j]+entry)*fee+carry
+                          best=min(best,l[j])
+                          if mode==1 and entry-best>=risk:sl=min(sl,best+1.5*atr[j])
+                          if mode==2 and entry-best>=1.5*risk:sl=min(sl,entry*(1-2*fee-2*slip),best+risk)
+                      dd=max(dd,peak-eq-adverse)
+                      ex=c[j]
+                  counts[reason]+=1
+                  ex*=1-d*slip
+                  p=qty*d*(ex-entry)-fee*qty*(ex+entry)+carry
+                  eq+=p;peak=max(peak,eq);dd=max(dd,peak-eq);n+=1
+                  if p>0:w+=1;gp+=p
+                  else:gl-=p
+                  m[months[k]]+=p;cursor=k+1
+              return eq,dd,n,w,gp,gl,m,gap_exits,counts
+          def metrics(x):
+              eq,dd,n,w,gp,gl,m,g,counts=x
+              return dict(net=round(eq,2),dd=round(dd,2),trades=int(n),win=round(100*w/max(n,1),2),pf=round(gp/gl,3) if gl else None,monthly=[round(z,2) for z in m],positive=int((m>0).sum()),gap_exits=int(g),exits=counts.tolist())
+          for exchange,df,fee in [("Binance",b,.0005),("Delta",delta,.000118)]:
+              ts=df.index.as_unit("s").asi8
+              o,h,l,c,v=(df[k].to_numpy() for k in df.columns)
+              months=(df.index.month.to_numpy()-4).astype(np.int64)
+              split=np.searchsorted(ts,int(pd.Timestamp("2026-10-01",tz="UTC").timestamp()))
+              assert len(ts)>300000
+              print("COVERAGE",json.dumps(dict(exchange=exchange,count=len(ts),first=str(df.index[0]),last=str(df.index[-1]),missing=int(np.sum(np.diff(ts)//60-1)))),flush=True)
+              sigs,atr,trend=indicators(30)
+              sig=sigs[6];idx=np.flatnonzero(sig)
+              slip=.0001
+              for label,lo,hi in [("train",0,split),("unseen",split,len(ts)),("continuous",0,len(ts))]:
+                  for stress in [0.,.0001]:
+                      x=metrics(run(sig,idx,atr,sigs[9],ts,o,h,l,c,months,3.,4.,0,10**9,lo,hi,fee,slip,stress))
+                      print("MATCHED_1M",json.dumps(dict(exchange=exchange,period=label,funding_stress=stress,metrics=x)),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binance-xaut-1m
+          path: binance_1m.csv.gz
