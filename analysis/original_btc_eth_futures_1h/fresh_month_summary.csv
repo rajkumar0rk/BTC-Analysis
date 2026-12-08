@@ -1,0 +1,17 @@
+asset,weekdays_only,offer,path,months,positive_months,trades,net,worst_dd,liquidations
+BTC,False,False,adverse_first,31,1,2376,-2201.5833000000002,96.211,11
+BTC,False,False,favorable_first,31,0,2133,-2617.0836,100.0,13
+BTC,False,True,adverse_first,31,3,2496,-1543.4774000000002,95.687,3
+BTC,False,True,favorable_first,31,1,2330,-2213.8909999999996,96.008,9
+BTC,True,False,adverse_first,31,1,1823,-1857.6841999999997,96.476,7
+BTC,True,False,favorable_first,31,0,1699,-2362.3829999999994,100.0,13
+BTC,True,True,adverse_first,31,3,1895,-1242.4222999999997,95.808,4
+BTC,True,True,favorable_first,31,1,1833,-1853.9407,94.783,6
+ETH,False,False,adverse_first,27,1,2007,-2017.6173999999999,99.446,13
+ETH,False,False,favorable_first,27,0,1861,-2357.5572,98.654,15
+ETH,False,True,adverse_first,27,3,2180,-1379.3979,96.768,6
+ETH,False,True,favorable_first,27,1,2027,-1900.9434999999996,99.115,12
+ETH,True,False,adverse_first,27,1,1619,-1616.3324,99.555,8
+ETH,True,False,favorable_first,27,1,1541,-1970.8595,96.762,9
+ETH,True,True,adverse_first,27,6,1677,-1016.472,95.0,5
+ETH,True,True,favorable_first,27,1,1650,-1471.4137,96.718,8

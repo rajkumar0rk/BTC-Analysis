@@ -1,0 +1,19 @@
+{
+  "data_commit": "df4f16b5dfa81d90ce4ec8affdd69cef8038894c",
+  "profile": "ema20_st_1h_100_50",
+  "capital": 100,
+  "margin": 10,
+  "notional_ceiling": 1000,
+  "sl_atr": 2,
+  "btc_trail": [
+    100,
+    50
+  ],
+  "eth_trail": "scaled relative to entry and 80000 reference",
+  "entry_delay_s": 60,
+  "fee_gst": 0.00059,
+  "offer_minutes": 27,
+  "funding": "excluded",
+  "slippage": 0,
+  "limitations": "Independent single-symbol portfolio liquidation proxy; not shared wallet simulation; trade OHLC not mark or bid ask; two paths, incomplete 2024; weekends excluded only on entries in sensitivity"
+}
