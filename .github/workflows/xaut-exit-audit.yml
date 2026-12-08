@@ -1,0 +1,193 @@
+name: XAUT Delta exit protection sweep
+on:
+  push:
+    branches: ['research/xaut-delta-api-check']
+    paths: ['.github/workflows/xaut-exit-audit.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: delta-xaut-research
+          run-id: 48060483072
+          github-token: ${{ github.token }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'numpy<2.3' 'pandas<3' numba
+      - name: Matched comparison
+        run: |
+          python - <<'PY'
+          import concurrent.futures as cf, urllib.request, urllib.parse, json, time, math
+          from datetime import datetime, timezone
+          import numpy as np, pandas as pd
+          from numba import njit
+          import io, zipfile
+          from pathlib import Path
+          start=pd.Timestamp("2026-04-17 12:45:00",tz="UTC")
+          end=pd.Timestamp("2026-12-08",tz="UTC")
+          delta=pd.read_csv("xautusd_1m.csv.gz",index_col=0,parse_dates=True)
+          delta.index=pd.to_datetime(delta.index,utc=True)
+          delta=delta.loc[(delta.index>=start)&(delta.index<end)]
+          names=["EMA20+ST reclaim","RSI+BB reversal","MACD+EMA50+ADX","VWAP+RSI","Donchian20","RSI+EMA50","EMA9/20 cross","BB/Keltner squeeze","Liquidity sweep+RSI","Supertrend flip"]
+          def ema(x,n):return x.ewm(span=n,adjust=False).mean()
+          def wild(x,n):return x.ewm(alpha=1/n,adjust=False,min_periods=n).mean()
+          @njit
+          def supertrend(h,l,c,atr):
+              out=np.ones(len(c),np.int8); ub=0.;lb=0.;d=1
+              for i in range(len(c)):
+                  if np.isnan(atr[i]):continue
+                  u=(h[i]+l[i])/2+3*atr[i]; b=(h[i]+l[i])/2-3*atr[i]
+                  if i==0 or np.isnan(atr[i-1]):ub=u;lb=b
+                  else:
+                      if u<ub or c[i-1]>ub:ub=u
+                      if b>lb or c[i-1]<lb:lb=b
+                  if d==1 and c[i]<lb:d=-1
+                  elif d==-1 and c[i]>ub:d=1
+                  out[i]=d
+              return out
+          def indicators(tf):
+              r=df.resample(f"{tf}min",label="left",closed="left")
+              q=r.agg(dict(open="first",high="max",low="min",close="last",volume="sum"))
+              q=q[r.close.count()==tf].copy()
+              C,H,L,V=q.close,q.high,q.low,q.volume
+              E9,E20,E50=ema(C,9),ema(C,20),ema(C,50)
+              atr=wild(pd.concat([H-L,(H-C.shift()).abs(),(L-C.shift()).abs()],axis=1).max(axis=1),14)
+              delta=C.diff();up=wild(delta.clip(lower=0),14);dn=wild(-delta.clip(upper=0),14)
+              rs=100-100/(1+up/dn)
+              mac=ema(C,12)-ema(C,26);ms=ema(mac,9)
+              dm1=H.diff();dm2=-L.diff();pd1=wild(dm1.where((dm1>dm2)&(dm1>0),0),14);md1=wild(dm2.where((dm2>dm1)&(dm2>0),0),14)
+              adx=wild(100*(pd1-md1).abs()/(pd1+md1).replace(0,np.nan),14)
+              mid=C.rolling(20).mean();sd=C.rolling(20).std(ddof=0);hi=H.rolling(20).max().shift();lo=L.rolling(20).min().shift()
+              st=pd.Series(supertrend(H.to_numpy(),L.to_numpy(),C.to_numpy(),atr.to_numpy()),index=q.index)
+              day=q.index.floor("D");vw=((H+L+C)/3*V).groupby(day).cumsum()/V.groupby(day).cumsum().replace(0,np.nan)
+              def cross(a,b):return (a>b)&(a.shift()<=b.shift())
+              def crossd(a,b):return (a<b)&(a.shift()>=b.shift())
+              def sig(a,b):return np.where(a,1,np.where(b,-1,0)).astype(np.int8)
+              S=[
+                sig((st==1)&(L<=E20)&cross(C,E20),(st==-1)&(H>=E20)&crossd(C,E20)),
+                sig(cross(C,mid-2*sd)&(rs<45),crossd(C,mid+2*sd)&(rs>55)),
+                sig(cross(mac,ms)&(C>E50)&(adx>20),crossd(mac,ms)&(C<E50)&(adx>20)),
+                sig(cross(C,vw)&(rs>50),crossd(C,vw)&(rs<50)),
+                sig(C>hi,C<lo),
+                sig((rs>=30)&(rs.shift()<30)&(C>E50),(rs<=70)&(rs.shift()>70)&(C<E50)),
+                sig(cross(E9,E20),crossd(E9,E20)),
+                sig((2*sd.shift()<1.5*atr.shift())&(C>mid+2*sd),(2*sd.shift()<1.5*atr.shift())&(C<mid-2*sd)),
+                sig((L<lo)&(C>lo)&(rs<50),(H>hi)&(C<hi)&(rs>50)),
+                sig((st==1)&(st.shift()==-1),(st==-1)&(st.shift()==1))]
+              # signal only at next minute after the complete signal bar closes.
+              closes=q.index.as_unit("s").asi8+tf*60
+              at=np.searchsorted(ts,closes)
+              valid=(at<len(ts))&(ts[np.minimum(at,len(ts)-1)]==closes)&(np.arange(len(q))>=55)
+              a_idx=np.searchsorted(closes,ts,side="right")-1
+              a=np.where(a_idx>=0,atr.to_numpy()[np.maximum(a_idx,0)],np.nan)
+              trend=np.where(a_idx>=0,np.where(C.to_numpy()[np.maximum(a_idx,0)]>E50.to_numpy()[np.maximum(a_idx,0)],1,-1),0).astype(np.int8)
+              arr=np.zeros((len(S),len(ts)),np.int8)
+              for j,s in enumerate(S):arr[j,at[valid]]=s[valid]
+              return arr,a,trend,np.where(a_idx>=0,adx.to_numpy()[np.maximum(a_idx,0)],np.nan),np.where(a_idx>=0,(adx>adx.shift()).to_numpy()[np.maximum(a_idx,0)],False)
+          @njit
+          def sim(sig,idx,atr,ts,o,h,l,c,months,lo,hi,fee,slip,stress,be,lock,trail_a,trail_d,opp,part_r,part_frac):
+              eq=0.; peak=0.; dd=0.; n=0; w=0; gp=0.; gl=0.; m=np.zeros(9); counts=np.zeros(6,np.int64)
+              cursor=lo; ptr=np.searchsorted(idx,lo)
+              while ptr<len(idx):
+                  i=idx[ptr];ptr+=1
+                  if i<cursor:continue
+                  if i>=hi:break
+                  d=sig[i];entry=o[i]*(1+d*slip);risk=3*atr[i]
+                  if not np.isfinite(risk) or risk<=0:continue
+                  qty=np.floor(1000/entry*1000)/1000
+                  if qty<=0:continue
+                  left=qty; sl=entry-d*risk; tp=entry+d*4*risk; best=entry
+                  # Exact break-even raw exit trigger, accounting for both fees and assumed exit slippage.
+                  breakeven=entry*(d+fee)/((d-fee)*(1-d*slip))
+                  cost_r=abs(breakeven-entry)/risk
+                  cash=-qty*entry*fee
+                  k=hi-1;ex=c[hi-1];reason=4;partial=False
+                  for j in range(i,hi):
+                      k=j
+                      if j>i and ts[j]-ts[j-1]!=60:ex=o[j];reason=3;break
+                      if j>i and ts[j]%28800==0:cash-=left*o[j]*stress
+                      if j>i and opp and sig[j]==-d:ex=o[j];reason=2;break
+                      # Stop first if OHLC cannot determine ordering. Stop updates apply next minute.
+                      if (d==1 and l[j]<=sl) or (d==-1 and h[j]>=sl):
+                          ex=min(o[j],sl) if d==1 else max(o[j],sl)
+                          reason=0;break
+                      bad=l[j] if d==1 else h[j]
+                      bad*=1-d*slip
+                      adverse=cash+left*(d*(bad-entry)-fee*bad)
+                      dd=max(dd,peak-eq-adverse)
+                      favorable=h[j] if d==1 else l[j]
+                      if part_r>0 and not partial and d*(favorable-entry)>=part_r*risk:
+                          qpart=np.floor(qty*part_frac*1000)/1000
+                          if qpart>0 and qpart<left:
+                              px=(entry+d*part_r*risk)*(1-d*slip)
+                              cash+=qpart*(d*(px-entry)-fee*px);left-=qpart
+                              partial=True;counts[5]+=1
+                      if d*(favorable-entry)>=4*risk:ex=tp;reason=1;break
+                      best=max(best,favorable) if d==1 else min(best,favorable)
+                      progress=d*(best-entry)/risk
+                      candidate=sl
+                      if be>=0 and progress>=max(be,cost_r):candidate=breakeven
+                      if lock>=0 and progress>=2.:candidate=max(candidate,entry+lock*risk) if d==1 else min(candidate,entry-lock*risk)
+                      if trail_a>0 and progress>=trail_a:
+                          t=best-d*trail_d*atr[i]
+                          candidate=max(candidate,t) if d==1 else min(candidate,t)
+                      sl=max(sl,candidate) if d==1 else min(sl,candidate)
+                      ex=c[j]
+                  ex*=1-d*slip
+                  p=cash+left*(d*(ex-entry)-fee*ex)
+                  eq+=p;peak=max(peak,eq);dd=max(dd,peak-eq);n+=1
+                  if p>1e-8:w+=1;gp+=p
+                  elif p<-1e-8:gl-=p
+                  m[months[k]]+=p;counts[reason]+=1;cursor=k+1
+              return eq,dd,n,w,gp,gl,m,counts
+          def met(x):
+              net,dd,n,w,gp,gl,m,counts=x
+              return dict(net=round(net,2),dd=round(dd,2),trades=int(n),win=round(100*w/max(n,1),2),pf=round(gp/gl,3) if gl else None,monthly=[round(x,2) for x in m],positive=int((m>1e-8).sum()),exits=counts.tolist())
+          df=delta;fee=.000118;slip=.0001
+          ts=df.index.as_unit("s").asi8
+          o,h,l,c,v=(df[k].to_numpy() for k in df.columns)
+          months=(df.index.month.to_numpy()-4).astype(np.int64)
+          split=np.searchsorted(ts,int(pd.Timestamp("2026-10-01",tz="UTC").timestamp()))
+          sigs,atr,trend,adx,rising=indicators(30)
+          sig=sigs[6];idx=np.flatnonzero(sig)
+          def ev(cfg,lo,hi,stress=0.):return met(sim(sig,idx,atr,ts,o,h,l,c,months,lo,hi,fee,slip,stress,*cfg))
+          def name(cfg):
+              be,lock,ta,td,opp,pr,pf=cfg
+              parts=[]
+              if be>=0:parts.append("fee protect" if be==0 else f"BE@{be}R")
+              if lock>=0:parts.append(f"lock {lock}R@2R")
+              if ta>0:parts.append(f"trail {td}ATR@{ta}R")
+              if opp:parts.append("opposite EMA")
+              if pr>0:parts.append(f"partial {pf*100:.0f}%@{pr}R")
+              return " + ".join(parts) if parts else "baseline"
+          import itertools
+          configs=[(be,lock,ta,td,opp,pr,pf) for be,lock,(ta,td),opp,(pr,pf) in itertools.product([-1.,0.,.25,.5,1.,1.5],[-1.,0.5,1.,1.5],[(0.,0.)]+[(a,d) for a in [.5,1.,2.] for d in [1.,1.5,2.,3.]],[False,True],[(0.,0.),(1.,.25),(1.,.5),(1.,.75),(2.,.25),(2.,.5),(2.,.75)])]
+          base=(-1.,-1.,0.,0.,False,0.,0.)
+          records=[]
+          for cfg in configs:
+              tr=ev(cfg,0,split)
+              full=ev(cfg,0,len(ts))
+              un=ev(cfg,split,len(ts))
+              records.append(dict(cfg=cfg,name=name(cfg),train=tr,full=full,unseen=un))
+          print("COUNT",len(records),flush=True)
+          # training ranking, then holdout results. Full-period ranking explicitly exploratory.
+          def rank(r,k):return (r[k]["positive"],r[k]["net"]/max(r[k]["dd"],1),r[k]["net"])
+          def brief(r):return dict(**r,stress=ev(tuple(r["cfg"]),0,len(ts),.0001),unseen_stress=ev(tuple(r["cfg"]),split,len(ts),.0001))
+          singles=[r for r in records if r["name"].count(" + ")==0]
+          for r in singles:print("SINGLE",json.dumps(brief(r)),flush=True)
+          eligible=[r for r in records if r["train"]["trades"]>=30 and r["train"]["net"]>0]
+          for r in sorted(eligible,key=lambda r:rank(r,"train"),reverse=True)[:12]:print("TRAIN_BEST",json.dumps(brief(r)),flush=True)
+          for r in sorted(records,key=lambda r:rank(r,"full"),reverse=True)[:15]:print("FULL_BEST",json.dumps(brief(r)),flush=True)
+          print("STATS",json.dumps(dict(full9=sum(r["full"]["positive"]==9 for r in records),full8=sum(r["full"]["positive"]==8 for r in records),positive_train_unseen=sum(r["train"]["net"]>0 and r["unseen"]["net"]>0 for r in records))),flush=True)
+          with open("exit_sweep.json","w") as f:json.dump(records,f)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xaut-exit-sweep
+          path: exit_sweep.json
