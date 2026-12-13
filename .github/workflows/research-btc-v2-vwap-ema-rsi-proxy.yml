@@ -1,0 +1,44 @@
+name: BTC V2 VWAP EMA RSI proxy backtest
+
+on:
+  push:
+    branches:
+      - research/btc-v2-vwap-ema-rsi-proxy-20261213
+    paths:
+      - 'scripts/backtest_btc_v2_vwap_ema_rsi_proxy.py'
+      - '.github/workflows/research-btc-v2-vwap-ema-rsi-proxy.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: btc-v2-vwap-ema-rsi-proxy
+  cancel-in-progress: false
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install pandas numpy tabulate
+
+      - name: Run BTC V2 proxy backtest
+        run: python scripts/backtest_btc_v2_vwap_ema_rsi_proxy.py
+
+      - name: Commit reports
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add analysis/btc_v2_vwap_ema_rsi_proxy
+          if ! git diff --cached --quiet; then
+            git commit -m "research: save BTC V2 proxy backtest results"
+            git push
+          fi
