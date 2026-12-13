@@ -1,0 +1,135 @@
+name: C12 SL3 TP9 maximum 4h holding
+on:
+  push:
+    branches: [research/c12-maxhold4h-20261213]
+    paths: ['.github/workflows/c12-maxhold4h.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: d309f931d1d90e9c144fe8884a8f0f183719fd3e
+          path: frozen-source
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pandas==3.1.1 numpy tabulate
+      - name: Reproduce C12 and test new contiguous data
+        env:
+          PYTHONPATH: frozen-source/scripts
+        run: |
+          python - <<'PY'
+          import json, inspect, hashlib
+          from pathlib import Path
+          import pandas as pd
+          import numpy as np
+          import research_btc15m_c13_local_robustness as r
+          configs=[dict(sl=3.,rr=3.,flip=False,filter="slope3")]
+          def source24():
+              root=Path("data/delta_india/BTCUSD/2024_verified_archive")
+              meta=json.loads((root/"manifest.json").read_text())
+              frames=[]
+              for p in meta["months"]:
+                  if p["series"]!="trade_1m" or not "2024-08"<=p["month"]<="2024-12":continue
+                  f=root/"trade_1m"/(p["month"]+".csv.gz")
+                  assert p["missing"]==0 and hashlib.sha256(f.read_bytes()).hexdigest()==p["sha256"]
+                  a=pd.read_csv(f);assert len(a)==p["observed"];frames.append(a)
+              assert len(frames)==5
+              d=pd.concat(frames,ignore_index=True).sort_values("time")
+              assert np.all(np.diff(d.time)==60)
+              d.index=pd.to_datetime(d.time,unit="s",utc=True)
+              return d
+          r.source24=source24
+          out=Path("c12-recheck");out.mkdir()
+          rows=[];ledgers=[];months=[]
+          def record(s,m,l):
+              assert not s["supertrend_flip_exit_enabled"]
+              duration=(pd.to_datetime(l.exit_time_utc)-pd.to_datetime(l.entry_time_utc)).dt.total_seconds()/60
+              assert duration.max()<=240
+              s.update(time_exits=int((l.exit_reason=="MAX_HOLD_4H").sum()),min_hold_min=float(duration.min()),max_hold_min=float(duration.max()),mean_hold_min=float(duration.mean()),median_hold_min=float(duration.median()))
+              rows.append(s);months.append(m.assign(rr=s["rr"]));ledgers.append(l.assign(rr=s["rr"]))
+              print("C12 "+json.dumps({k:s[k] for k in ("period","rr","flip","profile","stress","path_assumption","trades","wins","win_rate_pct","profit_factor","net_return_pct","net_profit_usd","max_floating_drawdown_pct","profitable_months","flip_exits","stop_exits","tp_exits","time_exits","min_hold_min","max_hold_min","mean_hold_min","median_hold_min")}),flush=True)
+          def engine(partial=False):
+              ns=r.engine()
+              src=inspect.getsource(r.base.simulate)
+              src=src.replace("qty=cash/entry",'qty=cash/entry*float(name.split("__P_")[1])/100')
+              old='            # For NOFLIP: no exit on ST reversal or opposing signal.'
+              assert src.count(old)==1
+              src=src.replace(old,old+'\n            # Maximum hold checked at the open, before observing the minute high/low.\n            if sec-position["entry_sec"]>=4*3600:\n                close_trade(raw_open,sec,"MAX_HOLD_4H")\n        if position is not None:')
+              if partial:
+                  src=src.replace('sec=int(end.timestamp())','sec=min(int(end.timestamp()),int(tm[-1]))')
+                  src=src.replace('assert not ledger.empty,(name,path_name)','if ledger.empty: return None,None,None')
+              exec(compile(src,"<maxhold4h>","exec"),ns)
+              return ns
+          for period in ("2024","2025","2026"):
+              data=r.prep(period)
+              for cfg in configs:
+                  for prof in (80,):
+                      for stress in (False,True):
+                          for path in r.base.PATHS:
+                              record(*r.replay(engine(),data,period,12,cfg,prof,path,stress))
+          # New interval only. Split on actual missing minute; no interpolation.
+          # Each independent segment uses a new wallet, no invented position across gaps.
+          root=Path("data/delta_india/BTCUSD/1m")
+          manifest=json.loads((root/"manifest.json").read_text())
+          frames=[]
+          for p in manifest["partitions"]:
+              if p["file"][:7] not in ("2026-10","2026-11","2026-12"):continue
+              f=root/p["file"]
+              assert hashlib.sha256(f.read_bytes()).hexdigest()==p["sha256_gzip"]
+              a=pd.read_csv(f);assert len(a)==p["observed_candles"];frames.append(a)
+          d=pd.concat(frames,ignore_index=True).sort_values("time")
+          assert not d.time.duplicated().any()
+          d.index=pd.to_datetime(d.time,unit="s",utc=True)
+          group=(d.time.diff()!=60).cumsum()
+          coverage=[]
+          start=r.date("2026-11-01")
+          for _,z in d.groupby(group):
+              z=z.loc[z.index>=z.index[0].ceil("15min")]
+              z=z.loc[z.index<(z.index[-1]+pd.Timedelta(minutes=1)).floor("15min")].copy()
+              if len(z)<1515 or z.index[-1]<start:continue
+              assert len(z)%15==0 and np.all(np.diff(z.time)==60)
+              first=max(start,z.index[0]+pd.Timedelta(minutes=1500))
+              if first>z.index[-1]:continue
+              em,st,trend,valid=r.base.st_and_ema(z,r.base.TF)
+              ind=r.base.make_indicators(z)
+              sig=r.base.make_signals(z,em,trend,valid,"reclaim",4)[0]
+              sig={i:v for i,v in sig.items() if z.index[i]>=first}
+              label="new_"+str(first.date())+"_"+str(z.index[-1].date())
+              coverage.append(dict(period=label,first_signal_eligible=str(first),last=str(z.index[-1]),signals=len(sig),source_minutes=len(z)))
+              # Original simulator uses IST month end marks. Adapt ONLY reporting
+              # for partial segment end, not entry, stop, target, or sizing.
+              src=inspect.getsource(r.base.simulate)
+              src=src.replace("qty=cash/entry",'qty=cash/entry*float(name.split("__P_")[1])/100')
+              src=src.replace('sec=int(end.timestamp())','sec=min(int(end.timestamp()),int(tm[-1]))')
+              src=src.replace('assert not ledger.empty,(name,path_name)','if ledger.empty: return None,None,None')
+              localfirst=first.tz_convert(r.TZ).strftime("%Y-%m")
+              locallast=z.index[-1].tz_convert(r.TZ).strftime("%Y-%m")
+              mm=pd.period_range(localfirst,locallast,freq="M").astype(str).tolist()
+              # Exclude month-end bookkeeping during warmup.
+              for cfg in configs:
+                  for prof in (80,):
+                      for stress in (False,True):
+                          for path in r.base.PATHS:
+                              ns=engine(partial=True)
+                              data=(z,em,st,trend,ind,sig,mm)
+                              s,m,l=r.replay(ns,data,label,12,cfg,prof,path,stress) if sig else (None,None,None)
+                              if s is not None:record(s,m,l)
+          print("C12_NEW_COVERAGE "+json.dumps(coverage),flush=True)
+          for m in months:
+              print("MONTHLY "+m.to_json(orient="records"),flush=True)
+          pd.DataFrame(rows).to_csv(out/"summary.csv",index=False)
+          pd.concat(months).to_csv(out/"monthly.csv",index=False)
+          pd.concat(ledgers).to_csv(out/"ledger.csv",index=False)
+          (out/"coverage.json").write_text(json.dumps(coverage,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: c12-maxhold4h-recheck
+          path: c12-recheck/
