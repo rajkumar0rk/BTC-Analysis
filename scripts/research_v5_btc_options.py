@@ -35,8 +35,11 @@ def load():
             if not d.index.equals(expected): raise ValueError(f"coverage {f}")
         pieces.append(d)
     d=pd.concat(pieces).sort_index().loc[:END+pd.Timedelta(hours=5)]
-    expected=pd.date_range("2025-01-01",END+pd.Timedelta(hours=5),freq="min",tz="UTC")
-    if not d.index.equals(expected): raise ValueError("required warmup/evaluation/tail coverage missing")
+    expected=pd.date_range(pd.Timestamp("2025-01-01",tz="UTC"),END+pd.Timedelta(hours=5),freq="min")
+    if not d.index.equals(expected):
+        missing=expected.difference(d.index)
+        raise ValueError(f"required warmup/evaluation/tail coverage missing: {len(missing)} intervals; first={list(missing[:5])}")
+    print(f"BTC archive verified: {len(d):,} contiguous 1m rows, {d.index[0]} through {d.index[-1]}",flush=True)
     return d
 def aggregate(d,freq,n):
     r=d.resample(freq,label="left",closed="left")
