@@ -37,7 +37,7 @@ def run(d,b):
         if not (r.trade and r.ready) or ts<=cooldown or not np.isfinite(r.vsma) or r.vsma<=0 or r.adx<20: continue
         k=int(idx.searchsorted(ts))
         if k>=len(idx) or idx[k]!=ts or k<=last_exit: continue
-        if r.day not in day0: day0[r.day]=eq; dayp[r.day]=0.
+        if r.day not in day0: day0[r.day]=START; dayp[r.day]=0.
         if dayp[r.day]<=-DAILY_STOP*day0[r.day]: continue
         vok=r.volume>1.2*r.vsma
         long=vok and r.ema9>r.ema21 and r.close>r.vwap and r.pdi>r.mdi and prev.loc[ts]<=r.oh and r.close>r.oh
