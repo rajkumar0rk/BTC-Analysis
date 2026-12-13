@@ -75,9 +75,21 @@ def load_minutes():
         raise ValueError("NaN in BTCUSD raw OHLCV")
     diffs = raw.index.to_series().diff().iloc[1:]
     bad = diffs[diffs != pd.Timedelta(minutes=1)]
+    truncation = None
     if len(bad):
-        raise ValueError(f"Minute gap detected; first={bad.index[0]} delta={bad.iloc[0]}")
-    return raw, [p.name for p in paths]
+        first_after_gap = bad.index[0]
+        last_before_gap = first_after_gap - bad.iloc[0]
+        original_rows = len(raw)
+        raw = raw.loc[:last_before_gap].copy()
+        truncation = {
+            "first_after_gap": str(first_after_gap),
+            "last_before_gap": str(last_before_gap),
+            "gap": str(bad.iloc[0]),
+            "rows_before_truncation": int(original_rows),
+            "rows_used": int(len(raw)),
+            "policy": "truncate at first discontinuity; never synthesize missing candles",
+        }
+    return raw, [p.name for p in paths], truncation
 
 
 def rsi_wilder(close, period):
@@ -311,7 +323,7 @@ def grouped_table(trades,cols):
 
 def main():
     OUT.mkdir(parents=True,exist_ok=True)
-    raw,files=load_minutes()
+    raw,files,truncation=load_minutes()
     bars=add_signals(build_5m(raw))
     summaries={}
     for mode in ("exact_session","btc_24h"):
@@ -330,8 +342,9 @@ def main():
     signal_counts.to_csv(OUT/"raw_signal_counts.csv",index=False)
     quality=dict(
         source="Delta Exchange India BTCUSD perpetual genuine 1m OHLCV",
-        files=files,month_count=len(files),minute_candles=int(len(raw)),five_minute_candles=int(len(bars)),
-        utc_start=str(raw.index.min()),utc_end=str(raw.index.max()),missing_minutes=0,
+        files_available=files,month_count_available=len(files),minute_candles_used=int(len(raw)),five_minute_candles=int(len(bars)),
+        utc_start=str(raw.index.min()),utc_end=str(raw.index.max()),missing_minutes_within_used_range=0,
+        source_gap_truncation=truncation,
         signal_model="OpenAlgo NIFTY_VWAP_EMA_RSI_V2 adapted to BTCUSD underlying",
         execution="completed 5m signal/reversal -> next 1m open",
         costs=dict(taker_fee_each_side=0.0005,gst_on_fee=0.18,effective_fee_each_side=TAKER_GST_RATE,
@@ -351,7 +364,7 @@ def main():
         f"Costs: taker 0.05%/side + 18% GST on fees + {SLIPPAGE_POINTS:g} BTC points adverse slippage/side.",
         f"USD P&L shown at fixed {QTY_BTC:g} BTC quantity.","",
         "## Data quality","~~~json",
-        json.dumps({k:quality[k] for k in ["month_count","minute_candles","five_minute_candles","utc_start","utc_end","missing_minutes"]},indent=2),
+        json.dumps({k:quality[k] for k in ["month_count_available","minute_candles_used","five_minute_candles","utc_start","utc_end","missing_minutes_within_used_range","source_gap_truncation"]},indent=2),
         "~~~","", "## Results"]
     for mode in ("exact_session","btc_24h"):
         lines += [f"### {mode}","~~~json",json.dumps(summaries[mode],indent=2),"~~~",""]
