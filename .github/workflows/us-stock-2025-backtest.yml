@@ -1,0 +1,154 @@
+name: Backtest US stocks 2025 (15 strategies)
+on:
+  push:
+    branches: ['research/us-stocks-2025-data']
+    paths: ['.github/workflows/us-stock-2025-backtest.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: us-stock-2025-1m
+          path: input
+          run-id: 49130748325
+          github-token: ${{ github.token }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pandas numpy exchange-calendars
+      - name: Execute causal backtests
+        shell: bash
+        run: |
+          mkdir -p output
+          python - <<'PY'
+          import pandas as pd
+          import numpy as np
+          import exchange_calendars as xc
+          import json, math
+          from pathlib import Path
+          from collections import defaultdict
+
+          names = ['ORB15_TRAIL','PD_HIGH','ORB15','ORB60','FIRST15_DIRECTION','ORB5','ORB30','ORB_RETEST','PD_LOW_RECLAIM','FAILED_BREAKDOWN','THREE_PULLBACK','INSIDE_BAR','ROLLING15_HIGH','GAP_UP','GAP_DOWN']
+          symbols = ['AAPL','MSFT','NVDA','TSLA']
+          fee = .0005
+          cal = xc.get_calendar('XNYS')
+          sessions = cal.sessions_in_range('2024-12-31','2025-12-31')
+          dates = [str(s.date()) for s in sessions]
+          minutes = {str(s.date()):int((cal.session_close(s)-cal.session_open(s)).total_seconds()/60) for s in sessions}
+          data = {}
+          for sym in symbols:
+              df = pd.read_csv(f'input/{sym}_2025_1m.csv')
+              ts = pd.to_datetime(df.ts,utc=True).dt.tz_convert('America/New_York')
+              df['date'] = ts.dt.strftime('%Y-%m-%d')
+              df['minute'] = ts.dt.hour*60+ts.dt.minute-570
+              df = df[(df.minute>=0)&(df.minute<df.date.map(minutes))]
+              days = {}
+              for d,g in df.groupby('date'):
+                  g = g.sort_values('minute')
+                  assert g.minute.tolist()==list(range(minutes[d])), (sym,d,'minute coverage')
+                  a=g[['open','high','low','close']].to_numpy(float)
+                  assert np.isfinite(a).all() and (a>0).all()
+                  days[d]=a
+              assert set(dates[1:]).issubset(days), (sym,'missing dates')
+              assert dates[0] in days, (sym,'missing prior-day warmup')
+              data[sym]=days
+
+          def candidates(a, prev, name):
+              # 5-minute bars only, labelled at completion; execution at next minute open
+              b=a.reshape(-1,5,4)
+              o=b[:,0,0]; h=b[:,:,1].max(1); l=b[:,:,2].min(1); c=b[:,-1,3]
+              ph=prev[:,1].max(); pl=prev[:,2].min(); pc=prev[-1,3]
+              rh=h[:3].max(); rl=l[:3].min()
+              gap=o[0]/pc-1
+              seen_break=False; seen_below=False
+              for i in range(len(c)-1):
+                  if name=='ORB15_TRAIL' and (i+1)*5>90: break
+                  sig=False
+                  n={'ORB15_TRAIL':3,'ORB15':3,'ORB60':12,'ORB5':1,'ORB30':6}.get(name)
+                  if n is not None and i>=n:
+                      level=h[:n].max()
+                      sig=c[i]>level and c[i-1]<=level
+                  elif name=='PD_HIGH' and i>=1:
+                      sig=c[i]>ph and c[i-1]<=ph
+                  elif name=='FIRST15_DIRECTION':
+                      sig=i==2 and c[i]>o[0]
+                  elif name=='ORB_RETEST' and i>=3:
+                      sig=seen_break and l[i]<=rh and c[i]>rh and c[i]>o[i]
+                      seen_break=seen_break or c[i]>rh
+                  elif name=='PD_LOW_RECLAIM':
+                      sig=(seen_below or l[i]<pl) and c[i]>pl
+                      seen_below=seen_below or l[i]<pl
+                  elif name=='FAILED_BREAKDOWN' and i>=3:
+                      sig=(seen_below or l[i]<rl) and c[i]>rl and c[i]>o[i]
+                      seen_below=seen_below or l[i]<rl
+                  elif name=='THREE_PULLBACK' and i>=4:
+                      sig=c[i-4]<c[i-3] and c[i-3]>c[i-2]>c[i-1] and c[i]>h[i-1]
+                  elif name=='INSIDE_BAR' and i>=2:
+                      sig=h[i-1]<h[i-2] and l[i-1]>l[i-2] and c[i]>h[i-1]
+                  elif name=='ROLLING15_HIGH' and i>=3:
+                      sig=c[i]>max(h[i-3:i])
+                  elif name=='GAP_UP' and i>=3:
+                      sig=gap>=.01 and c[i]>rh and c[i-1]<=rh
+                  elif name=='GAP_DOWN' and i>=1:
+                      sig=gap<=-.01 and c[i]>pc and c[i-1]<=pc
+                  if sig: yield (i+1)*5
+
+          def simulate(name, slip=0):
+              equity=1000.; peak=equity; dd=0.; trades=[]; monthly={}; day_equity=[]
+              trail=name=='ORB15_TRAIL'; sl=.01 if trail else .005; tp=.05 if trail else .01
+              for j,d in enumerate(dates[1:],1):
+                  m=d[:7]
+                  if m not in monthly: monthly[m]=[equity,equity,0]
+                  signals=sorted((i,sym) for sym in symbols for i in candidates(data[sym][d],data[sym][dates[j-1]],name))
+                  used=set(); free=0
+                  for i,sym in signals:
+                      if i<free or sym in used: continue
+                      a=data[sym][d]; entry=a[i,0]*(1+slip)
+                      if entry<=0 or equity<=0: continue
+                      qty=equity/(entry*(1+fee))
+                      stop=entry*(1-sl); target=entry*(1+tp); high=entry
+                      exit_px=a[-1,3]; reason='close'; k=len(a)-1
+                      for k in range(i,len(a)):
+                          op,hi,lo,cl=a[k]
+                          if op<=stop: exit_px=op; reason='stop_gap'; break
+                          if op>=target: exit_px=target; reason='target'; break
+                          if lo<=stop: exit_px=stop; reason='stop'; break
+                          if hi>=target: exit_px=target; reason='target'; break
+                          # New trailing stop is effective on the following minute only.
+                          high=max(high,hi)
+                          if trail and high>=entry*1.01: stop=max(stop,high*.99)
+                      exit_px*=1-slip
+                      pnl=qty*(exit_px-entry)-qty*(entry+exit_px)*fee
+                      equity+=pnl
+                      peak=max(peak,equity); dd=max(dd,1-equity/peak)
+                      trades.append(dict(strategy=name,date=d,symbol=sym,entry_minute=i,exit_minute=k,entry=entry,exit=exit_px,quantity=qty,pnl=pnl,reason=reason,equity=equity))
+                      monthly[m][2]+=1; used.add(sym); free=k+1
+                  monthly[m][1]=equity; day_equity.append((d,equity))
+              p=np.array([t['pnl'] for t in trades]); wins=p[p>0].sum(); loss=-p[p<0].sum()
+              mm={m:round((v[1]/v[0]-1)*100,4) for m,v in monthly.items()}
+              return dict(strategy=name,slippage_bps=slip*10000,trades=len(p),net_pnl=round(equity-1000,4),return_pct=round((equity/1000-1)*100,4),win_rate=round(float((p>0).mean()*100),4) if len(p) else None,pf=round(float(wins/loss),4) if loss else None,max_realized_dd_pct=round(dd*100,4),positive_months=sum(v>0 for v in mm.values()),monthly=mm),trades
+          rules={'ORB15_TRAIL':'15m range close cross; cutoff 11:00; SL 1%, TP 5%, trail activates +1%, distance 1%', 'PD_HIGH':'5m close crosses prior regular-session high', 'ORB15':'5m close crosses 15m opening high','ORB60':'crosses 60m opening high','FIRST15_DIRECTION':'enter after green first 15m','ORB5':'crosses 5m opening high','ORB30':'crosses 30m opening high','ORB_RETEST':'after close above 15m range, later bar touches range high and closes bullish above it','PD_LOW_RECLAIM':'trade below previous session low then close above','FAILED_BREAKDOWN':'trade below 15m opening low then bullish close above','THREE_PULLBACK':'advance then two lower closes followed by close above previous bar high','INSIDE_BAR':'strict inside bar then close above inside high','ROLLING15_HIGH':'close above prior three completed 5m highs','GAP_UP':'open >=1% above prior close and cross 15m high','GAP_DOWN':'open >=1% below prior close and cross prior close'}
+          results=[]; all_trades=[]
+          for name in names:
+              res,tr=simulate(name)
+              results.append(res); all_trades.extend(tr)
+              print('RESULT '+json.dumps({k:v for k,v in res.items() if k!='monthly'}),flush=True)
+          stress=[simulate(n,.0005)[0] for n in names]
+          for r in stress: print('STRESS '+json.dumps({k:v for k,v in r.items() if k!='monthly'}),flush=True)
+          Path('output/results.json').write_text(json.dumps({'assumptions':{'capital':1000,'fractional_shares':True,'one_position_portfolio':True,'one_trade_per_symbol_per_day':True,'same_time_tie':'alphabetical symbol','baseline_sl':.005,'baseline_tp':.01,'fee_per_side':fee,'base_slippage':0,'baseline_cutoff':'last completed 5m signal before close','ambiguous_bar':'stop first','trailing':'next-minute updates','rules_reconstructed':True,'drawdown':'realized trade-close equity'},'rules':rules,'results':results,'stress':stress},indent=2))
+          pd.DataFrame(all_trades).to_csv('output/trades.csv',index=False)
+          pd.DataFrame([{**{k:v for k,v in r.items() if k!='monthly'},**r['monthly']} for r in results]).to_csv('output/summary.csv',index=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: us-stock-2025-backtest-results
+          path: output/
+          if-no-files-found: error
+          retention-days: 30
