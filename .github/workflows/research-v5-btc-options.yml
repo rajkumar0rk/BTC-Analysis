@@ -1,0 +1,32 @@
+name: V5 BTC options research
+on:
+  push:
+    branches: [research/v5-btc-options]
+    paths:
+      - 'scripts/research_v5_btc_options.py'
+      - '.github/workflows/research-v5-btc-options.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/research_v5_btc_options.py
+            data/delta_india/BTCUSD/1m
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pandas==2.2.3 numpy==2.1.3 requests==2.32.5
+      - run: python -u scripts/research_v5_btc_options.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v5-options-research
+          path: scratch/v5_options/
+          if-no-files-found: warn
