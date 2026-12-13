@@ -13,8 +13,9 @@ OUT=ROOT/"scratch/v5_options"
 OUT.mkdir(parents=True,exist_ok=True)
 CACHE=OUT/"option_candles"
 CACHE.mkdir(exist_ok=True)
-START=pd.Timestamp("2025-02-01",tz="UTC")
-END=pd.Timestamp("2026-11-01",tz="UTC")
+START=pd.Timestamp("2025-01-01",tz="UTC")
+END=pd.Timestamp("2026-01-01",tz="UTC")
+TAIL=END+pd.Timedelta(days=8)
 Q=.01
 S=requests.Session()
 S.mount("https://",HTTPAdapter(max_retries=Retry(total=4,backoff_factor=1,status_forcelist=[429,500,502,503,504],allowed_methods=["GET"])))
@@ -23,19 +24,19 @@ def load():
     pieces=[]
     for p in m["partitions"]:
         month=p["file"][:7]
-        if not "2025-01"<=month<="2026-11": continue
+        if not "2025-01"<=month<="2026-01": continue
         f=SRC/p["file"]
         if hashlib.sha256(f.read_bytes()).hexdigest()!=p["sha256_gzip"]: raise ValueError(f"checksum {f}")
         d=pd.read_csv(f)
         d["timestamp"]=pd.to_datetime(d.pop("time"),unit="s",utc=True)
         d=d.set_index("timestamp")
         if len(d)!=p["observed_candles"] or not d.index.is_unique or not d.index.is_monotonic_increasing: raise ValueError(f"invalid archive {f}")
-        if month!="2026-11":
+        if month<="2026-01":
             expected=pd.date_range(p["utc_start"],p["utc_end_exclusive"],freq="min",inclusive="left")
             if not d.index.equals(expected): raise ValueError(f"coverage {f}")
         pieces.append(d)
-    d=pd.concat(pieces).sort_index().loc[:END+pd.Timedelta(hours=5)]
-    expected=pd.date_range(pd.Timestamp("2025-01-01",tz="UTC"),END+pd.Timedelta(hours=5),freq="min")
+    d=pd.concat(pieces).sort_index().loc[:TAIL]
+    expected=pd.date_range(pd.Timestamp("2025-01-01",tz="UTC"),TAIL,freq="min")
     if not d.index.equals(expected):
         missing=expected.difference(d.index)
         raise ValueError(f"required warmup/evaluation/tail coverage missing: {len(missing)} intervals; first={list(missing[:5])}")
@@ -59,8 +60,29 @@ def pd_rsi(c):
     ch=c.diff(); g=ch.clip(lower=0).ewm(alpha=1/14,adjust=False,min_periods=14).mean()
     l=(-ch.clip(upper=0)).ewm(alpha=1/14,adjust=False,min_periods=14).mean()
     return (100-100/(1+g/l)).mask(l.eq(0),100).mask(g.eq(0)&l.eq(0),50)
-def signals(d):
-    b=aggregate(d,"5min",5); h=aggregate(d,"1h",60)
+def warmup():
+    start=START-pd.Timedelta(days=31); parts=[]
+    while start<START:
+        end=min(start+pd.Timedelta(minutes=5*1899),START)
+        r=S.get("https://api.india.delta.exchange/v2/history/candles",params=dict(resolution="5m",symbol="BTCUSD",start=int(start.timestamp()),end=int(end.timestamp())),timeout=30)
+        r.raise_for_status(); payload=r.json()
+        if not payload.get("success") or not isinstance(payload.get("result"),list):raise RuntimeError(f"warmup API {payload}")
+        parts.extend(payload["result"]); start=end
+    b=pd.DataFrame(parts)
+    b.index=pd.to_datetime(b.pop("time"),unit="s",utc=True)
+    b=b.loc[~b.index.duplicated(keep="last")].sort_index()
+    b=b[b.index<START][["open","high","low","close","volume"]].apply(pd.to_numeric,errors="raise")
+    expected=pd.date_range(START-pd.Timedelta(days=31),START,freq="5min",inclusive="left")
+    missing=expected.difference(b.index)
+    if len(missing):b=b.loc[b.index>missing[-1]]
+    if len(b)<7*288 or b.index[-1]!=START-pd.Timedelta(minutes=5):raise ValueError("less than seven contiguous warmup days; cannot claim full 2025")
+    if not b.index.equals(pd.date_range(b.index[0],b.index[-1],freq="5min")):raise ValueError("warmup gap")
+    b.to_csv(OUT/"warmup_5m.csv")
+    print(f"Warmup {b.index[0]} to {b.index[-1]}, {len(b)} actual 5m rows, dropped earlier gaps={len(missing)}",flush=True)
+    return b
+def signals(d,warm):
+    b=pd.concat([warm,aggregate(d,"5min",5)])
+    h=aggregate(b,"1h",12)
     c=b.close; day=b.index.normalize()
     vwap=((b.high+b.low+c)/3*b.volume).groupby(day).cumsum()/b.volume.groupby(day).cumsum()
     # Recovered regime scoring, using continuous causal indicator history.
@@ -104,9 +126,9 @@ def signals(d):
         records.append(row)
     return pd.DataFrame(records,columns=["signal","range_high","range_low","context","status","entry"])
 def fee(btc,premium):return min(btc*Q*.0003,premium*Q*.10)*1.18
-def candles(symbol,start):
-    end=start+pd.Timedelta(minutes=240)
-    path=CACHE/f"{symbol}_{start:%Y%m%d_%H%M}.csv"
+def candles(symbol,start,minutes=240):
+    end=start+pd.Timedelta(minutes=minutes)
+    path=CACHE/f"{symbol}_{start:%Y%m%d_%H%M}_{minutes}m.csv"
     if path.exists():
         x=pd.read_csv(path)
     else:
@@ -162,8 +184,23 @@ def replay(d,t,balance=100,anchor_symbol=None):
         reason="STOP" if hit.low.iloc[0]<=stop else "TARGET"
     x2=x.loc[exit_request:]
     row.update(exit_request=exit_request,reason=reason)
-    if x2.empty or x2.index[0]>exit_request+pd.Timedelta(minutes=5):
-        return dict(row,status="UNRESOLVED_EXIT",worst_case=-row["entry_cash"])
+    expiry=pd.to_datetime(symbol.rsplit("-",1)[1],format="%d%m%y",utc=True)+pd.Timedelta(hours=12)
+    # Exit order remains pending; never use a zero-volume carried price.
+    x2=x2[x2.index<expiry]
+    if x2.empty:
+        cursor=max(exit_request,t+pd.Timedelta(minutes=241))
+        while cursor<expiry:
+            end=min(cursor+pd.Timedelta(minutes=1899),expiry-pd.Timedelta(minutes=1))
+            more=candles(symbol,cursor,int((end-cursor).total_seconds()/60))
+            if more is not None and not more.empty:
+                x2=more.loc[(more.index>=exit_request)&(more.index<expiry)]
+                if not x2.empty:break
+            cursor=end+pd.Timedelta(minutes=1)
+    if x2.empty:
+        # No verified settlement price: carry to scheduled expiry and use a separately
+        # labelled zero-recovery stress scenario, never report it as a realized fill.
+        return dict(row,status="EXPIRY_UNVERIFIED",exit=expiry,worst_case=-row["entry_cash"],stress_net=-row["entry_cash"])
+    row["exit_delay_min"]=(x2.index[0]-exit_request).total_seconds()/60
     exit_time=x2.index[0]; ep=float(x2.open.iloc[0])
     xf=fee(float(d.loc[exit_time,"open"]),ep)
     gross=(ep-premium)*Q
@@ -177,18 +214,18 @@ def main():
         r.update(expected_net=expected,parity=abs(r.get("net",float("inf"))-expected)<.002)
         ar.append(r);print("anchor",r,flush=True)
     pd.DataFrame(ar).to_csv(OUT/"anchors.csv",index=False)
-    ss=signals(d);ss.to_csv(OUT/"signals.csv",index=False)
-    rows=[];balance=100.;peak=100.;dd=0.;last=None;unresolved=False
+    warm=warmup();ss=signals(d,warm);ss.to_csv(OUT/"signals.csv",index=False)
+    rows=[];balance=100.;peak=100.;dd=0.;last=None;unresolved=False;stress_total=0.
     for t in sorted(ss.loc[ss.status=="RETEST","entry"].dropna().unique()):
         t=pd.Timestamp(t)
         if t>=END:continue
-        if unresolved or (last is not None and t<=last):
+        if last is not None and t<=last:
             rows.append(dict(entry_requested=t,status="BLOCKED_OPEN_POSITION"));continue
         r=replay(d,t,balance)
         if r["status"]=="CLOSED":
             balance+=r["net"];peak=max(peak,balance);dd=max(dd,(peak-balance)/peak);last=r["exit"]
-        elif r["status"]=="UNRESOLVED_EXIT":
-            unresolved=True
+        elif r["status"]=="EXPIRY_UNVERIFIED":
+            unresolved=True;last=r["exit"];stress_total+=r["stress_net"];balance+=r["stress_net"];dd=max(dd,(peak-balance)/peak)
         rows.append(r);pd.DataFrame(rows).to_csv(OUT/"trades.csv",index=False)
         print(r,flush=True)
     trades=pd.DataFrame(rows,columns=None if rows else ["entry_requested","status","net"])
@@ -197,11 +234,13 @@ def main():
     net=closed.get("net",pd.Series(dtype=float)); fees=closed.get("fees",pd.Series(dtype=float))
     # Data from the original validation blocks is not fresh holdout data.
     monthly=[]
-    for month in pd.period_range("2025-02","2026-10",freq="M"):
+    for month in pd.period_range("2025-01","2025-12",freq="M"):
         a=closed[pd.to_datetime(closed.entry_requested,utc=True).dt.strftime("%Y-%m")==str(month)]
-        monthly.append(dict(month=str(month),closed=len(a),net=float(a.get("net",pd.Series(dtype=float)).sum())))
+        u=trades[(trades.status=="EXPIRY_UNVERIFIED")&(pd.to_datetime(trades.entry_requested,utc=True).dt.strftime("%Y-%m")==str(month))]
+        monthly.append(dict(month=str(month),closed=len(a),net=float(a.get("net",pd.Series(dtype=float)).sum()),unverified_expiry=len(u),stress_net=float(a.get("net",pd.Series(dtype=float)).sum()+u.get("stress_net",pd.Series(dtype=float)).sum())))
     pd.DataFrame(monthly).to_csv(OUT/"monthly.csv",index=False)
-    report=dict(classification="RECONSTRUCTION_ONLY_NOT_FROZEN_V5",anchor_execution_parity=all(r["parity"] for r in ar),anchor_signal_parity=all(pd.Timestamp(a[0],tz="UTC") in set(ss.entry.dropna()) for a in anchors),start=str(START),end_exclusive=str(END),signals=len(ss),context=int(ss.context.sum()),retests=int((ss.status=="RETEST").sum()),closed=len(closed),wins=int((net>0).sum()),losses=int((net<0).sum()),gross=float(closed.get("gross",pd.Series(dtype=float)).sum()),fees=float(fees.sum()),realized_net=float(net.sum()),realized_balance=balance,realized_drawdown_pct=dd*100,unresolved_exit=unresolved,profit_factor=float(net[net>0].sum()/abs(net[net<0].sum())) if (net<0).any() else None,limitations=["legacy regime history window and breakout wrapper not recovered","BTCUSD futures as index-fee proxy","candle timestamps assumed open; volume-positive trade open not executable quote","retrospective candidate selection; no bid/ask or slippage","2025 historical fee schedule not attested","mixed previously explored and untested periods"])
+    report=dict(classification="RECONSTRUCTION_ONLY_NOT_FROZEN_V5",anchor_execution_parity=all(r["parity"] for r in ar),anchor_signal_parity=all(pd.Timestamp(a[0],tz="UTC") in set(ss.entry.dropna()) for a in anchors),start=str(START),end_exclusive=str(END),signals=len(ss),context=int(ss.context.sum()),retests=int((ss.status=="RETEST").sum()),closed=len(closed),wins=int((net>0).sum()),losses=int((net<0).sum()),gross=float(closed.get("gross",pd.Series(dtype=float)).sum()),fees=float(fees.sum()),realized_net=float(net.sum()),realized_balance=100+float(net.sum()) if not unresolved else None,scenario_balance=balance,scenario_drawdown_pct=dd*100,unverified_expiry=unresolved,zero_recovery_stress_pnl=stress_total,late_exits=int((closed.get("exit_delay_min",pd.Series(dtype=float))>5).sum()),blocked=int((trades.status=="BLOCKED_OPEN_POSITION").sum()),profit_factor=float(net[net>0].sum()/abs(net[net<0].sum())) if (net<0).any() else None,limitations=["legacy regime history window and breakout wrapper not recovered","BTCUSD futures as index-fee proxy","candle timestamps assumed open; volume-positive trade open not executable quote","retrospective candidate selection; no bid/ask or slippage","2025 historical fee schedule not attested","mixed previously explored and untested periods","exit order stays pending until next positive-volume candle or documented scheduled expiry; any unverified settlement uses separately labeled zero-recovery scenario","warmup 5m fetched directly from Delta"])
     (OUT/"summary.json").write_text(json.dumps(report,indent=2))
+    print(pd.DataFrame(monthly).to_string(index=False),flush=True)
     print(json.dumps(report,indent=2))
 if __name__=="__main__":main()
