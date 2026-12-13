@@ -1,0 +1,78 @@
+name: Download US stock 1m data (2025)
+on:
+  push:
+    branches: ['research/us-stocks-2025-data']
+    paths: ['.github/workflows/us-stock-2025-download.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pandas pyarrow huggingface_hub exchange-calendars
+      - name: Download and audit public data
+        env:
+          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+        shell: bash
+        run: |
+          mkdir -p output
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          import pandas as pd
+          import exchange_calendars as xc
+          from huggingface_hub import hf_hub_download
+
+          symbols = ['AAPL', 'MSFT', 'NVDA', 'TSLA']
+          columns = ['ts','open','high','low','close','volume']
+          cal = xc.get_calendar('XNYS')
+          sessions = cal.sessions_in_range('2025-01-01','2025-12-31')
+          expected = {str(s.date()): int((cal.session_close(s)-cal.session_open(s)).total_seconds()/60) for s in sessions}
+          report = {'source':'syncster-data/historical-market-data','year':2025,'expected_sessions':len(expected),'symbols':{}}
+          failed = False
+          for symbol in symbols:
+              try:
+                  path = hf_hub_download(repo_id=report['source'], repo_type='dataset', filename=f'data/stocks/1m/{symbol[0]}/{symbol}.parquet', token=False)
+                  df = pd.read_parquet(path, columns=columns)
+                  df['ts'] = pd.to_datetime(df['ts'], utc=True)
+                  df = df[(df.ts >= '2024-12-31T00:00:00Z') & (df.ts < '2026-01-01T05:00:00Z')].copy()
+                  df = df.sort_values('ts')
+                  local = df.ts.dt.tz_convert('America/New_York')
+                  df = df[local.dt.date.astype(str).between('2024-12-31','2025-12-31')].copy()
+                  duplicates = int(df.ts.duplicated(keep=False).sum())
+                  invalid = int((df[columns[1:]].isna().any(axis=1) | (df.low <= 0) | (df.high < df[['open','close','low']].max(axis=1)) | (df.low > df[['open','close']].min(axis=1)) | (df.volume < 0)).sum())
+                  local = df.ts.dt.tz_convert('America/New_York')
+                  date = local.dt.strftime('%Y-%m-%d')
+                  minute = local.dt.hour*60 + local.dt.minute
+                  lengths = date.map(expected)
+                  regular = df[(minute >= 570) & (minute < 570+lengths)].copy()
+                  counts = regular.ts.dt.tz_convert('America/New_York').dt.strftime('%Y-%m-%d').value_counts().to_dict()
+                  missing = [d for d in expected if d not in counts]
+                  incomplete = {d:{'actual':int(counts.get(d,0)), 'expected':n} for d,n in expected.items() if counts.get(d,0)!=n}
+                  months = sorted({d[:7] for d in counts})
+                  df.to_csv(f'output/{symbol}_2025_1m.csv',index=False)
+                  report['symbols'][symbol] = {'rows_with_warmup_and_extended_hours':len(df),'regular_session_rows':len(regular),'first_utc':str(df.ts.min()),'last_utc':str(df.ts.max()),'months':months,'duplicate_timestamp_rows':duplicates,'invalid_ohlcv_rows':invalid,'missing_sessions':missing,'incomplete_sessions':incomplete}
+                  print(symbol, len(df), 'regular', len(regular), 'months', len(months), 'missing sessions',len(missing),'incomplete',len(incomplete),flush=True)
+                  if len(months)!=12 or duplicates or invalid or missing:
+                      failed = True
+              except Exception as exc:
+                  report['symbols'][symbol] = {'error':str(exc)}
+                  print(symbol, repr(exc),flush=True)
+                  failed = True
+              Path('output/coverage.json').write_text(json.dumps(report,indent=2))
+          if failed:
+              raise SystemExit('Data download or basic quality audit failed; inspect coverage.json')
+          PY
+      - name: Upload data and coverage audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: us-stock-2025-1m
+          path: output/
+          if-no-files-found: error
+          retention-days: 14
