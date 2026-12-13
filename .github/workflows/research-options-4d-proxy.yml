@@ -1,0 +1,73 @@
+name: BTC options 4D proxy research
+on:
+  push:
+    branches: [research/btc-options-4d-20261213]
+    paths:
+      - '.github/workflows/research-options-4d-proxy.yml'
+      - 'scripts/research_options_4d_proxy.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: options-4d-proxy-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  monthly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        month: ['2026-01','2026-02','2026-03','2026-04','2026-05','2026-06','2026-07']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'numpy==2.2.6' 'pandas==2.2.3'
+      - run: python scripts/research_options_4d_proxy.py --self-test
+      - name: Download Delta public candles and replay frozen strategy
+        run: python scripts/research_options_4d_proxy.py --month "${{ matrix.month }}" --output "scratch/options-4d-results/${{ matrix.month }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: options-4d-proxy-${{ matrix.month }}
+          path: scratch/options-4d-results/${{ matrix.month }}/
+          if-no-files-found: warn
+  summary:
+    needs: monthly
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: options-4d-proxy-*
+          path: results
+      - name: Report monthly coverage and net returns
+        run: |
+          python - <<'PY'
+          import csv, json, os
+          from pathlib import Path
+          rows = []
+          for month in [f"2026-{i:02d}" for i in range(1,8)]:
+              for spread in (1,2,3):
+                  paths = list(Path("results").glob(f"**/{month}/summary-{spread}.json"))
+                  if not paths:
+                      paths = list(Path("results").glob(f"**/options-4d-proxy-{month}/summary-{spread}.json"))
+                  data = json.loads(paths[0].read_text()) if len(paths)==1 else {}
+                  rows.append({k: data.get(k) for k in ("complete","trades","wins","losses","gross","fees","net","win_rate_percent","profit_factor","realized_drawdown_percent","net_without_largest_win")} | {"month":month,"synthetic_spread_percent":spread,"status":"complete_proxy" if data.get("complete") else "incomplete_or_missing"})
+          with open("monthly_summary.csv","w") as f:
+              w=csv.DictWriter(f,fieldnames=list(rows[0]))
+              w.writeheader()
+              w.writerows(rows)
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("## LOW FIDELITY — synthetic bid/ask, not historical BBO\n\nIndependent $100 monthly accounts. Missing results are not zero.\n\n| Month | Spread % | Trades | Net USD | Status |\n|---|---:|---:|---:|---|\n")
+              for r in rows:
+                  f.write(f"| {r['month']} | {r['synthetic_spread_percent']} | {r['trades']} | {r['net']} | {r['status']} |\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: options-4d-monthly-summary
+          path: monthly_summary.csv
