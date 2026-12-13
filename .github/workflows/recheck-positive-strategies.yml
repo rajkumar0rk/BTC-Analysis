@@ -1,0 +1,23 @@
+name: Positive strategies execution recheck
+on:
+  push:
+    branches: [research/positive-strategies-recheck-20261213]
+    paths: ['scripts/recheck_positive_15m_strategies.py', '.github/workflows/recheck-positive-strategies.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy pandas
+      - run: python scripts/recheck_positive_15m_strategies.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: positive-strategies-recheck
+          path: analysis/positive_strategies_recheck/
