@@ -365,36 +365,17 @@ def evaluate_stoch_rsi_strategy(
 # NAUTILUS CONFIG
 # ============================================================
 
-class BTCStochRSIConfig(StrategyConfig):
-
-    def __init__(
-        self,
-        *,
-        instrument_id: InstrumentId,
-        bar_type: BarType,
-        minimum_candles: int = 60,
-        oversold: float = 20.0,
-        overbought: float = 80.0,
-        bullish_rsi_min: float = 50.0,
-        bullish_rsi_max: float = 70.0,
-        bearish_rsi_min: float = 30.0,
-        bearish_rsi_max: float = 50.0,
-        **_kwargs: object,
-    ) -> None:
-        super().__init__()
-
-        self.instrument_id = instrument_id
-        self.bar_type = bar_type
-        self.minimum_candles = minimum_candles
-
-        self.oversold = oversold
-        self.overbought = overbought
-
-        self.bullish_rsi_min = bullish_rsi_min
-        self.bullish_rsi_max = bullish_rsi_max
-
-        self.bearish_rsi_min = bearish_rsi_min
-        self.bearish_rsi_max = bearish_rsi_max
+class BTCStochRSIConfig(StrategyConfig, frozen=True):
+    """Nautilus msgspec configuration; signal thresholds unchanged."""
+    instrument_id: InstrumentId
+    bar_type: BarType
+    minimum_candles: int = 60
+    oversold: float = 20.0
+    overbought: float = 80.0
+    bullish_rsi_min: float = 50.0
+    bullish_rsi_max: float = 70.0
+    bearish_rsi_min: float = 30.0
+    bearish_rsi_max: float = 50.0
 
 
 # ============================================================
