@@ -1,0 +1,63 @@
+name: BTC options Z40 Z45 research (Jan-Sep 2026)
+on:
+  push:
+    branches: ["research/z40-z45-options-2026"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install research dependencies
+        run: python -m pip install pandas nautilus_trader
+      - name: Stage temporary research code and verified BTC data
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp -R research/z40_z45_options "$RUNNER_TEMP/z40-z45"
+          cd "$RUNNER_TEMP/z40-z45"
+          python -m compileall -q backtests btc_options data
+          python bootstrap.py
+          python -m pip freeze > environment.txt
+      - name: Download option MARK candles and run frozen FA125 Z40 Z45
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/z40-z45"
+          python -m backtests.btc_stoch_rsi_option.jan_sep_2026_locked_pipeline_v3 --label "ci-z40-z45" 2>&1 | tee run.log
+      - name: Publish backtest summary and diagnostics only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: z40-z45-options-results
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/z40-z45/backtests/*_summary.csv
+            ${{ runner.temp }}/z40-z45/backtests/*_trades_after_fee.csv
+            ${{ runner.temp }}/z40-z45/backtests/*_diagnostics.csv
+            ${{ runner.temp }}/z40-z45/backtests/*audit*.csv
+            ${{ runner.temp }}/z40-z45/backtests/*_skips.csv
+            ${{ runner.temp }}/z40-z45/environment.txt
+            ${{ runner.temp }}/z40-z45/run.log
+      - name: Show monthly and aggregate summary
+        if: success()
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/z40-z45/backtests"
+          for file in jan_sep_2026_locked_6configs_ci-z40-z45_monthly_summary.csv jan_sep_2026_locked_6configs_ci-z40-z45_aggregate_summary.csv; do
+            echo "### $file" >> "$GITHUB_STEP_SUMMARY"
+            echo '~~~csv' >> "$GITHUB_STEP_SUMMARY"
+            cat "$file" >> "$GITHUB_STEP_SUMMARY"
+            echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+          done
