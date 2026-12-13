@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install research dependencies
-        run: python -m pip install pandas==3.1.2 nautilus_trader==1.231.0
+        run: python -m pip install pandas==3.1.2
       - name: Stage temporary research code and verified BTC data
         shell: bash
         run: |
@@ -27,8 +27,23 @@ jobs:
           cp -R research/z40_z45_options "$RUNNER_TEMP/z40-z45"
           cd "$RUNNER_TEMP/z40-z45"
           python -m compileall -q backtests btc_options data
-          python -c 'from backtests.btc_stoch_rsi_option import jan_sep_2026_locked_pipeline_v3 as p; cli=p.signal_cli_module(); c=cli.BTCStochRSIConfig(instrument_id=cli.BTCUSD.id, bar_type=cli.BAR_TYPE, oversold=30.0, overbought=70.0); assert c.oversold == 30 and c.overbought == 70; print("Strategy configuration import smoke passed")'
+
           python bootstrap.py
+          python - <<'PY'
+          from pathlib import Path
+          from backtests.btc_stoch_rsi_option import jan_sep_2026_locked_pipeline_v3 as p
+          cli = p.signal_cli_module()
+          assert cli.STOCH_OVERSOLD == 30.0 and cli.STOCH_OVERBOUGHT == 70.0
+          p.audit_module()
+          p.recovery_module()
+          p.core.install_locked_exits()
+          data = cli.prepare(Path("data/btc/btc_5m_2026-01.csv"))
+          sample = tuple(values[:700] for values in data)
+          optimized = cli.replay(sample)
+          reference = cli.replay(sample, prefilter=False)
+          assert optimized == reference, "Optimized crossover prefilter differs from direct evaluator"
+          print("Original signal evaluator parity smoke passed:", len(reference), "signals")
+          PY
           python -m pip freeze > environment.txt
       - name: Download option MARK candles and run frozen FA125 Z40 Z45
         shell: bash
