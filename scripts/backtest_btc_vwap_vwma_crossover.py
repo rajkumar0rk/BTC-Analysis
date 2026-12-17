@@ -61,7 +61,8 @@ def contiguous_segments(raw):
     """Split on every missing or non-minute timestamp; never bridge a gap."""
     if len(raw) == 0:
         return []
-    ns = raw.index.view("int64")
+    # pandas 3+ may retain datetime64[s] for Unix-second inputs; normalize before comparing nanoseconds.
+    ns = raw.index.as_unit("ns").view("int64")
     cuts = np.where(np.diff(ns) != ONE_MINUTE_NS)[0] + 1
     bounds = np.r_[0, cuts, len(raw)]
     return [raw.iloc[int(a):int(b)].copy() for a, b in zip(bounds[:-1], bounds[1:]) if b > a]
