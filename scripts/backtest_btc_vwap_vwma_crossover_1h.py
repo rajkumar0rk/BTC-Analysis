@@ -452,6 +452,7 @@ def main():
         compare_rows.append(
             {
                 "VWMA bars": period,
+                "window hours": period,
                 "window minutes": period * SIGNAL_MINUTES,
                 "trades": s["trades"],
                 "win rate %": s["win_rate_pct"],
@@ -464,7 +465,7 @@ def main():
     compare = pd.DataFrame(compare_rows)
 
     lines = [
-        "# BTCUSD session VWAP + rolling VWMA crossover",
+        "# BTCUSD 1h session VWAP + rolling VWMA crossover",
         "",
         "## Frozen rules",
         "- Signal: completed 1h candle where VWMA crosses session VWAP and close confirms above/below both.",
