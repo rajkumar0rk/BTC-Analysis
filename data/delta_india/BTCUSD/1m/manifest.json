@@ -6,8 +6,8 @@
   "resolution": "1m",
   "timestamp_unit": "unix_seconds_utc",
   "timestamp_label": "as_returned_by_API",
-  "requested_through_utc": "2026-12-31",
-  "generated_at_utc": "2027-01-01T10:01:22.782642+00:00",
+  "requested_through_utc": "2027-01-01",
+  "generated_at_utc": "2027-01-02T09:28:17.190245+00:00",
   "note": "Missing candles are reported but never fabricated; OHLCV is not bid/ask/order book.",
   "partitions": [
     {
@@ -225,6 +225,15 @@
       "observed_candles": 43200,
       "missing_minutes": 1440,
       "sha256_gzip": "aa67daee5aa9ce4ea4d41bb684905565155a5106cce03942dc84bcee4383d1d3"
+    },
+    {
+      "file": "2027-01.csv.gz",
+      "utc_start": "2027-01-01T00:00:00+00:00",
+      "utc_end_exclusive": "2027-01-02T00:00:00+00:00",
+      "expected_minutes": 1440,
+      "observed_candles": 1440,
+      "missing_minutes": 0,
+      "sha256_gzip": "9390682381bca37f0a54d72a1353e839822d05f9e044cf2fc6e7e70b599830ae"
     }
   ]
 }
